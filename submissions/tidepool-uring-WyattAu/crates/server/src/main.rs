@@ -13,6 +13,7 @@
 //!   --terrain P   core terrain map (docs/CORE.md -> Terrain), default data/tidepool_terrain.txt;
 //!                 `none` = the open map. Pass the same file to tide-bot --terrain.
 
+mod allocator;
 mod game;
 mod net;
 mod udp;
@@ -23,10 +24,6 @@ fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
-
-#[cfg(feature = "mimalloc")]
-#[global_allocator]
-static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);

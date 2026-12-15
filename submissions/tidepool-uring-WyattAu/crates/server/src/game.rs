@@ -1786,7 +1786,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
             let n = prof.ticks.max(1) as u32;
             let secs = last_report.elapsed().as_secs_f64();
             eprintln!(
-                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | conns +{} -{} slow-kicks {} udp-tx-drops {}",
+                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | live {}B allocs {} | conns +{} -{} slow-kicks {} udp-tx-drops {}",
                 w.tick,
                 w.online,
                 (prof.sim / n).as_secs_f64() * 1e3,
@@ -1797,6 +1797,8 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
                 prof.bytes as f64 / secs / 1e6,
                 w.t_build_us,
                 w.t_send_us,
+                crate::allocator::snapshot().live_bytes,
+                crate::allocator::snapshot().total_allocs,
                 if w.online > 0 { (prof.bytes as f64 / secs / w.online as f64) as u64 } else { 0 },
                 stats.accepted.load(Ordering::Relaxed),
                 stats.closed.load(Ordering::Relaxed),
