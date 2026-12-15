@@ -24,6 +24,10 @@ fn arg(name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     // HOTSPOT_SEED (FRENZY_SEED is the old name)

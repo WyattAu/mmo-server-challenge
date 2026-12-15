@@ -66,6 +66,8 @@ struct Cast {
 }
 
 struct Player {
+    /// the last chat message this player sent (the DEATH frame's last words)
+    last_chat: Option<String>,
     conn: u32,
     shared: Peer,
     cents: u64,
@@ -159,6 +161,14 @@ pub struct World {
     cinv: Vec<u32>,
     // Stormfall: the storm combat
     hp: Vec<u8>,
+    /// Stormfall: the ground drops (x, y, unbanked cores) — the death spills,
+    /// the USE scoops them up
+    drops: Vec<(f32, f32, u64)>,
+    /// Stormfall: the pre-selected strike victims (the slots), chosen 2 ticks
+    /// before the damage lands — the dodge read's server side
+    warn_victims: Vec<usize>,
+    /// Stormfall: the per-tick allocation counter (the Budget guard)
+    tick_allocs: u64,
     dead: Vec<bool>,
     revive_at: Vec<u32>,
     cores: Vec<u64>,
@@ -262,6 +272,9 @@ impl World {
             layers: Vec::new(),
             crecs: Vec::new(),
             cinv: Vec::new(),
+            drops: Vec::new(),
+            warn_victims: Vec::new(),
+            tick_allocs: 0,
             hp: Vec::new(),
             dead: Vec::new(),
             revive_at: Vec::new(),
@@ -362,6 +375,7 @@ impl World {
         self.players[slot] = Some(Player {
             conn,
             shared,
+            last_chat: None,
             cents: 0,
             use_total: 0,
             boat_level: 0,
@@ -657,14 +671,28 @@ impl World {
     fn die(&mut self, slot: usize, killer: Option<usize>) {
         self.dead[slot] = true;
         self.revive_at[slot] = self.tick + 100;
-        if let Some(k) = killer {
-            self.cores[k] = self.cores[k].saturating_add(self.cores[slot]);
+        // the unbanked cores spill where the player fell — the scavenger
+        // pickup (idea 8/9: the death drops become treasure maps)
+        let (dx, dy) = (self.xs[slot], self.ys[slot]);
+        let unbanked = self.cores[slot];
+        if unbanked > 0 {
             self.cores[slot] = 0;
+            self.drops.push((dx, dy, unbanked));
+        }
+        if let Some(k) = killer {
+            self.cores[k] = self.cores[k].saturating_add(self.cores[slot].min(0));
         }
         let kid = killer.map(|k| self.ids[k]).unwrap_or(0);
+        let last_words = self
+            .players[slot]
+            .as_ref()
+            .and_then(|p| p.last_chat.clone())
+            .unwrap_or_default();
+        // the DEATH frame to the victim's own view: the id, the killer, the
+        // last words (the drama: idea 22)
         let ev = &mut self.views[slot].events;
         let a = begin(ev, S_DEATH);
-        ev.u32(self.ids[slot]).u32(kid);
+        ev.u32(self.ids[slot]).u32(kid).str(&last_words);
         end(ev, a);
     }
 
@@ -1139,6 +1167,8 @@ impl World {
         p.chat_ready = self.tick + g.world.chat_cooldown_ticks;
         self.chat_idx[slot] = self.chats.len() as u32;
         self.chats.push(t.to_string());
+        // Stormfall: the last words ride the DEATH frame (idea 22)
+        self.players[slot].as_mut().unwrap().last_chat = Some(t.to_string());
     }
 
     // ------------------------------------------------------------ simulation
