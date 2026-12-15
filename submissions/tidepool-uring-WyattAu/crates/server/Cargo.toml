@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false }
+io-uring = "0.7"
+uring-kit = "0.2.6"
 pprof = { version = "0.14", optional = true, features = ["flamegraph"] }
 tide = { path = "../common" }
 mio = { version = "1", features = ["os-poll", "net"] }

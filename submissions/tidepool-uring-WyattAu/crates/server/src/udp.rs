@@ -197,9 +197,15 @@ impl IoThread {
     }
 
     fn run(mut self, mut poll: Poll) {
+        // URING_UDP=1: the io_uring receive path (the multishot RecvMsgMulti
+        // with the provided-buffer ring) instead of the mio loop.
+        if std::env::var("URING_UDP").as_deref() == Ok("1") {
+            return self.run_uring();
+        }
         let mut events = Events::with_capacity(64);
         let mut buf = vec![0u8; 65536];
         let mut last_sweep = Instant::now();
+        let mut returns = 0u32;
         loop {
             let _ = poll.poll(&mut events, Some(Duration::from_millis(20)));
             if self.h.take_flush() {
@@ -686,4 +692,163 @@ pub fn chunk_broadcast(bcast: &[u8]) -> Vec<Arc<Vec<u8>>> {
     let mut v = Vec::new();
     split_frames(bcast, |c| v.push(Arc::new(c.to_vec())));
     v
+}
+
+// ============================================================ the io_uring
+// receive path (URING_UDP=1): ONE armed multishot RecvMsgMulti per socket
+// streams every datagram into the provided-buffer ring; the source address
+// rides in the provided buffer's header (RecvMsgOut::name_data); the buffer
+// returns via the ring-tail advance. The tick cadence, the sweeps, and the
+// session handling are identical to the mio path.
+
+use std::os::fd::AsRawFd as _;
+
+impl IoThread {
+    fn run_uring(mut self) {
+        // The PBUF rings register ONLY while the ring is R_DISABLED
+        // (the kernel 6.8: an active ring rejects them with EINVAL —
+        // the earlier run's panic). The flow: the R_DISABLED build ->
+        // the PBUF register -> the arm-all -> the enable -> the ops.
+        let mut bld = io_uring::IoUring::builder();
+        bld.setup_r_disabled();
+        let mut ring: io_uring::IoUring = bld.build(4096).expect("udp ring");
+        let submitter_fd = ring.as_raw_fd();
+        // the provided-buffer ring: 4096 entries x 2048 bytes
+        let mut pring = uring_kit::UdpRing::new(4096, 2048).expect("udp pbuf ring");
+        // SAFETY: the ring fd is this thread's live io_uring instance.
+        unsafe { pring.register(submitter_fd, 1) }.expect("pbuf register");
+        // SAFETY: the ring is registered; the arm-all initializes the
+        // descriptors and the tail.
+        unsafe { pring.arm_all() };
+        // the enable: the ring activates after the registrations
+        unsafe { ring.submitter().register_enable_rings() }.expect("enable rings");
+
+        // the msghdr for the armed multishot recvmsg: the name buffer's
+        // size tells the kernel how much address space to reserve per
+        // datagram; the payload comes from the provided buffers.
+        let mut msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        msghdr.msg_namelen = 128;
+
+        // arm the multishot recvmsg
+        let entry = io_uring::opcode::RecvMsgMulti::new(
+            io_uring::types::Fd(self.sock.as_raw_fd()),
+            &msghdr as *const _ as *const libc::msghdr,
+            1, // the bgid
+        )
+        .flags(libc::MSG_DONTWAIT as u32)
+        .build();
+        unsafe {
+            let mut sq = ring.submission();
+            sq.push(&entry).expect("push recv");
+        }
+        ring.submit().expect("submit recv");
+        ring.submit().expect("submit recv");
+
+        let mut last_sweep = Instant::now();
+        let mut returns = 0u32;
+        loop {
+            // the cadence: wait up to 20ms for completions (the tick windows)
+            let _ = ring.submit_and_wait(20);
+            if self.h.take_flush() {
+                for l in self.sessions.values_mut() {
+                    l.msgs = 0;
+                    l.bytes = 0;
+                }
+            }
+            // the CQE drain: the batched (the returns after the batch)
+            let mut batch: Vec<(u32, u32, Vec<u8>, SocketAddr)> = Vec::new();
+            let mut rearm = false;
+            for cqe in ring.completion() {
+                let res = cqe.result();
+                let flags = cqe.flags();
+                if res >= 0 {
+                    let bid = (res >> 16) as u32;
+                    let len = (res & 0xFFFF) as u32;
+                    // SAFETY: the buffer is a live provided buffer (not
+                    // returned yet).
+                    let payload = unsafe {
+                        let (p, l) = pring.buf_ptr(bid, len as usize);
+                        let d = std::slice::from_raw_parts(p, l);
+                        if let Ok(out) = io_uring::types::RecvMsgOut::parse(d, &msghdr) {
+                            Some((out.payload_data().to_vec(), parse_sockaddr(out.name_data())))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((payload, addr)) = payload {
+                        self.stats.bytes_in.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        self.on_datagram(&payload, addr);
+                        batch.push((bid, 0, payload, addr));
+                    }
+                    returns += 1;
+                    if flags & 1 == 0 {
+                        // IORING_CQE_F_BUFFER unset: the multishot op died:
+                        // re-arm after the batch
+                        rearm = true;
+                    }
+                } else if -res != libc::ECANCELED {
+                    eprintln!("udp uring: recvmsg error {}", -res);
+                    rearm = true;
+                }
+            }
+            if returns > 0 {
+                // SAFETY: the payloads were copied before the return.
+                unsafe { pring.return_bufs(returns) };
+                returns = 0;
+            }
+            if rearm {
+                let entry = io_uring::opcode::RecvMsgMulti::new(
+                    io_uring::types::Fd(self.sock.as_raw_fd()),
+                    &msghdr as *const _ as *const libc::msghdr,
+                    0,
+                )
+                .flags(libc::MSG_DONTWAIT as u32)
+                .build();
+                // SAFETY: the entry is valid; the SQ has space.
+                unsafe {
+                    let mut sq = ring.submission();
+                    sq.push(&entry).expect("push re-arm");
+                }
+                ring.submit().expect("submit re-arm");
+            }
+            // the dead sessions' sweep (the same cadence as the mio path)
+            let now = Instant::now();
+            if now - last_sweep >= Duration::from_millis(50) {
+                last_sweep = now;
+                let dead: Vec<SocketAddr> = self
+                    .sessions
+                    .iter()
+                    .filter(|(_, l)| l.s.kill.load(Ordering::Relaxed) || now - l.last_rx > IDLE_TIMEOUT)
+                    .map(|(a, _)| *a)
+                    .collect();
+                for a in dead {
+                    self.close(a, true);
+                }
+            }
+            if !self.inbox.is_empty() {
+                self.h.inbox.lock().unwrap().append(&mut self.inbox);
+            }
+            let _ = batch;
+        }
+    }
+}
+
+/// The sockaddr bytes (from RecvMsgOut::name_data) -> SocketAddr.
+fn parse_sockaddr(bytes: &[u8]) -> SocketAddr {
+    if bytes.len() >= 16 && bytes[0] == 10 {
+        // AF_INET6
+        let mut a = [0u16; 8];
+        for (i, w) in bytes[8..24].chunks_exact(2).enumerate() {
+            a[i] = u16::from_le_bytes([w[0], w[1]]);
+        }
+        let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+        SocketAddr::V6(std::net::SocketAddrV6::new(a.into(), port, 0, 0))
+    } else if bytes.len() >= 8 && bytes[0] == 2 {
+        // AF_INET
+        let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+        let ip = [bytes[4], bytes[5], bytes[6], bytes[7]];
+        SocketAddr::V4(std::net::SocketAddrV4::new(ip.into(), port))
+    } else {
+        SocketAddr::V4(std::net::SocketAddrV4::new([127, 0, 0, 1].into(), 0))
+    }
 }
