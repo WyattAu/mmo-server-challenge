@@ -8,6 +8,7 @@ mimalloc = { version = "0.1", default-features = false }
 io-uring = "0.7"
 uring-kit = "0.2.6"
 lru-policy = "0.1"
+percentile-kit = "0.1"
 conformance-kit = "0.1"
 pprof = { version = "0.14", optional = true, features = ["flamegraph"] }
 tide = { path = "../common" }

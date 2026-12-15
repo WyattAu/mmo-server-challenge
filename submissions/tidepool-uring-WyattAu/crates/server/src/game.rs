@@ -200,6 +200,10 @@ pub struct World {
     // the fanout split (us): build_view vs send_tick, drained per tick
     t_build_us: u64,
     t_send_us: u64,
+    // the percentile trackers (the lock-free sliding windows): the tick
+    // durations + the fanout durations — the jitter profile per 5s window
+    tick_tracker: percentile_kit::PercentileTracker<4096>,
+    fan_tracker: percentile_kit::PercentileTracker<4096>,
     /// clients speak UDP (STATE/TICK_END go out unreliably)
     pub udp: bool,
 }
@@ -303,6 +307,8 @@ impl World {
             online: 0,
             t_build_us: 0,
             t_send_us: 0,
+            tick_tracker: percentile_kit::PercentileTracker::new(),
+            fan_tracker: percentile_kit::PercentileTracker::new(),
             udp: false,
         }
     }
@@ -1781,12 +1787,18 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         prof.fan += t3 - t2;
         prof.worst = prof.worst.max(t3 - t0);
         prof.bytes += bytes;
+        // the percentile trackers: the tick + the fanout durations (the
+        // lock-free records: the jitter profile per 5s window)
+        let tick_us = (t3 - t0).as_micros() as f64;
+        let fan_us = (t3 - t2).as_micros() as f64;
+        w.tick_tracker.record(tick_us);
+        w.fan_tracker.record(fan_us);
 
         if last_report.elapsed() >= Duration::from_secs(5) {
             let n = prof.ticks.max(1) as u32;
             let secs = last_report.elapsed().as_secs_f64();
             eprintln!(
-                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | live {}B allocs {} | conns +{} -{} slow-kicks {} udp-tx-drops {}",
+                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | tick p50/p99/p999 {}us/{}us/{}us | live {}B allocs {} | conns +{} -{} slow-kicks {} udp-tx-drops {}",
                 w.tick,
                 w.online,
                 (prof.sim / n).as_secs_f64() * 1e3,
@@ -1797,6 +1809,9 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
                 prof.bytes as f64 / secs / 1e6,
                 w.t_build_us,
                 w.t_send_us,
+                w.tick_tracker.p50().unwrap_or(0.0),
+                w.tick_tracker.p99().unwrap_or(0.0),
+                w.tick_tracker.p999().unwrap_or(0.0),
                 crate::allocator::snapshot().live_bytes,
                 crate::allocator::snapshot().total_allocs,
                 if w.online > 0 { (prof.bytes as f64 / secs / w.online as f64) as u64 } else { 0 },
