@@ -478,3 +478,11 @@ html, body { overscroll-behavior: none; }
   .stat b { font-size: 16px; }
   #topbar { gap: 8px; }
 }
+
+/* Stormfall: the vitals */
+.hp-bar { display: inline-block; width: 90px; height: 10px; background: rgba(10,14,20,.8); border-radius: 5px; vertical-align: middle; overflow: hidden; }
+.hp-bar span { display: block; height: 100%; background: linear-gradient(90deg, #D0607F, #2BA88A); transition: width .25s; }
+#death-overlay { position: fixed; inset: 0; background: rgba(40,0,10,.55); display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 60; pointer-events: none; }
+#death-overlay.hidden { display: none; }
+#death-overlay .big { font-size: 42px; font-weight: 800; color: #FF6A45; text-shadow: 0 2px 12px rgba(0,0,0,.7); letter-spacing: 2px; }
+#death-overlay .sub { margin-top: 10px; font-size: 16px; color: #F2EAD3; }

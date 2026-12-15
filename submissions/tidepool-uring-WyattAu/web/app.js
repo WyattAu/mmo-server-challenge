@@ -10,7 +10,10 @@ import * as T from './terrain.js?v=9';
 // ------------------------------------------------------------ protocol
 // core: HELLO, MOVE, USE, LAYER; 0xA0+ are Tidepool's extensions
 const C = { HELLO: 1, MOVE: 2, USE: 3, LAYER: 4, CAST: 0xa1, HOOK: 0xa2, FIGHT_END: 0xa3, SELL: 0xa4, BUY_BOAT: 0xa5, OPEN_BOX: 0xa6, PICK: 0xa7, CHAT: 0xa8 };
-const S = { WELCOME: 0x81, STATE: 0x82, LEAVE: 0x83, INFO: 0x84, RESULT: 0x85, HOTSPOT: 0x86, TICK_END: 0x87, REJECT: 0x88, FISH: 0xa1, WALLET: 0xa2, CHAT: 0xa3, FEED: 0xa4, WORLD: 0xa5, BOBBERS: 0xa6 };
+const S = { WELCOME: 0x81, STATE: 0x82, LEAVE: 0x83, INFO: 0x84, RESULT: 0x85, HOTSPOT: 0x86, TICK_END: 0x87, REJECT: 0x88, FISH: 0xa1, WALLET: 0xa2, CHAT: 0xa3, FEED: 0xa4, WORLD: 0xa5, BOBBERS: 0xa6, HEALTH: 0xa7, DEATH: 0xa8 };
+// Stormfall: the storm's eye (the hotspot) + my combat state
+let storm = { x: 5000, y: 5000, r: 200, strikeT: 0 };
+let cores = 0;
 // USE outcomes (data/core.json): what a crab trap turns up
 const TRAP = ['a hermit crab', 'a blue crab', 'a stone crab', 'a lobster', 'a sunken coin purse', 'a pirate’s doubloon'];
 const F = { CAST_OK: 1, NIBBLE: 2, BITE: 3, FIGHT: 4, CAUGHT: 5, ESCAPED: 6, SPOOKED: 7, MISSED: 8 };
@@ -264,13 +267,28 @@ function handle(op, r) {
       }
       break;
     }
+    case S.HEALTH: {
+      const id = r.u32(), hp = r.u8();
+      if (id === me.id) { me.hp = hp; renderVitals(); } else { const e = ents.get(id); if (e) e.hp = hp; }
+      break;
+    }
+    case S.DEATH: {
+      const id = r.u32(), killer = r.u32();
+      const kn = (ents.get(killer) || {}).name || (killer === 0 ? 'the storm' : 'someone');
+      if (id === me.id) { me.dead = true; me.reviveAt = performance.now() + 5000; sys(`<b>${esc(me.name)}</b> was struck down by <b>${esc(kn)}</b>. The storm revives you in 5 s.`); renderVitals(); }
+      else { const e = ents.get(id); if (e) { e.dead = true; e.reviveAt = performance.now() + 5000; } sys(`<b>${(ents.get(id) || {}).name || 'A player'}</b> was struck down by <b>${esc(kn)}</b>.`); }
+      break;
+    }
+    case S.HOTSPOT: {
+      r.u32(); storm.x = r.f32(); storm.y = r.f32(); storm.r = r.f32();
+      break;
+    }
     case S.RESULT: {
       r.u32(); const outcome = r.u16(); r.u64();
       const found = TRAP[outcome] || 'something';
       toast(`Crab trap: ${found}!`);
       break;
     }
-    case S.HOTSPOT: break; // the Big Frenzy also arrives in WORLD
     case S.TICK_END: {
       me.tick = r.u32(); r.u32();
       const x = r.f32(), y = r.f32();
@@ -473,6 +491,24 @@ function myZone() { return (me.state & 3) === 0 && T.isLand(me.x, me.y) ? -1 : T
 
 // ------------------------------------------------------------ HUD
 let lastTownKey = '';
+function renderVitals() {
+  const hp = me.hp ?? 100;
+  const fill = $('#hp-fill');
+  if (fill) { fill.style.width = `${hp}%`; fill.style.background = hp > 60 ? '#2BA88A' : hp > 30 ? '#D9A62E' : '#D0607F'; }
+  const num = $('#hp-num'); if (num) num.textContent = String(hp);
+  const c = $('#cores'); if (c) c.textContent = String(cores);
+  const ov = $('#death-overlay');
+  if (ov) {
+    if (me.dead) {
+      ov.classList.remove('hidden');
+      const left = Math.max(1, Math.ceil((me.reviveAt - performance.now()) / 1000));
+      $('#revive').textContent = `${left}s`;
+    } else { ov.classList.add('hidden'); }
+  }
+}
+// the revive countdown tick
+setInterval(() => { if (me.dead) renderVitals(); }, 250);
+
 function renderHUD() {
   if (!G) return;
   $('#money').textContent = fmt$(wallet.cents);
@@ -1540,6 +1576,17 @@ function drawAngler(e, isMe, t) {
   const st = e.state ?? 0;
   let vessel = st & 3;
   const act = (st >> 2) & 7;
+  const dead = e.dead || (isMe && me.dead);
+  const hp = e.hp ?? (isMe ? me.hp : 100);
+  if (dead) { ctx.save(); ctx.globalAlpha = 0.42; }
+  // the health bar above the head (only when hurt)
+  if (hp < 100 && !dead) {
+    const bw = 26, bx = x - bw / 2, by = y - 34 * scaleK;
+    ctx.fillStyle = 'rgba(10,14,20,.75)';
+    ctx.fillRect(bx, by, bw, 5);
+    ctx.fillStyle = hp > 60 ? '#2BA88A' : hp > 30 ? '#D9A62E' : '#D0607F';
+    ctx.fillRect(bx + 1, by + 1, (bw - 2) * (hp / 100), 3);
+  }
   // Another player in open water without a boat (e.g. a core-only client such as the load-test bots,
   // which never buy one) is drawn in a boat (the zone's, at least the bay boat), so nobody appears to wade or swim.
   // Display only: the server and the core rules don't change.
@@ -1603,6 +1650,7 @@ function drawAngler(e, isMe, t) {
       } else bobber(bx, by, zoom);
     }
   }
+  if (dead) { ctx.restore(); }
 }
 
 // Name tags skip any spot already taken, so crowds stay readable; you and the
@@ -1859,6 +1907,32 @@ function frame(t) {
   drawTowns(t, y0, y1);
   drawPalms(t, y0, y1);
   drawLaunch(t);
+  // Stormfall: the storm's eye — the red glow, the strike flashes at the
+  // 20-tick cadence (tick % 20 === 0), the loot pulse when the meteor falls
+  function drawStorm(tt) {
+    if (!me.id) return;
+    const sx = storm.x - cam.x + CW / 2, sy = storm.y - cam.y + CH / 2, sr = storm.r;
+    if (sx < -sr - 100 || sx > CW + sr + 100 || sy < -sr - 100 || sy > CH + sr + 100) return;
+    const phase = (tt % 3000) / 3000; // the strike cadence pulse
+    const flash = tt % 3000 < 160 ? 0.5 : 0;
+    ctx.save();
+    const grad = ctx.createRadialGradient(sx, sy, sr * 0.2, sx, sy, sr);
+    grad.addColorStop(0, `rgba(255,60,20,${0.28 + flash * 0.3})`);
+    grad.addColorStop(0.7, `rgba(180,40,60,${0.18 + phase * 0.1})`);
+    grad.addColorStop(1, 'rgba(120,20,80,0.05)');
+    ctx.fillStyle = grad;
+    ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = `rgba(255,120,60,${0.5 + flash * 0.4})`; ctx.lineWidth = 2 + flash * 2;
+    ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.stroke();
+    // the meteor: the falling streak every cycle
+    const fall = (tt % 3000) / 3000;
+    if (fall > 0.7) {
+      const fy = sy - sr * (1 - (fall - 0.7) / 0.3) - 60;
+      ctx.strokeStyle = `rgba(255,180,80,${(fall - 0.7) / 0.3})`; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(sx + 40, fy - 50); ctx.lineTo(sx, fy); ctx.stroke();
+    }
+    ctx.restore();
+  }
   // people, sorted so lower ones draw in front
   const list = [];
   for (const e of ents.values()) {
@@ -1874,6 +1948,7 @@ function frame(t) {
   for (const e of list) drawAngler(e, e === me, t);
   drawFx(t);
   drawFrenzies(t, true);
+  drawStorm(t);
   const taken = [[CW / 2 - 200, 0, CW / 2 + 200, 40]]; // keep clear of the hint pill
   const byNear = list.slice().sort((a, b) => (b === me) - (a === me) || Math.hypot(a.rx - me.rx, a.ry - me.ry) - Math.hypot(b.rx - me.rx, b.ry - me.ry));
   for (const e of byNear) drawLabels(e, e === me, t, taken);

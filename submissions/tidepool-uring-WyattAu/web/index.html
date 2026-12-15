@@ -23,6 +23,9 @@
     <nav id="zones" aria-label="Fishing zones"></nav>
     <div class="wallet">
       <div class="stat"><label>Cash</label><b id="money">$0.00</b><span id="goal" class="goal hidden"></span></div>
+      <div class="stat"><label>Health</label><span class="hp-bar"><span id="hp-fill" style="width:100%"></span></span><b id="hp-num">100</b></div>
+      <div class="stat"><label>Storm cores</label><b id="cores">0</b></div>
+      <div class="stat"><label>Time to revive</label><b id="revive" class="hidden">5s</b></div>
       <div class="stat cooler"><label>Cooler</label><b id="cooler">0/6</b><span id="cooler-value"></span></div>
       <button id="sell" class="btn" disabled>Sell catch</button>
     </div>
@@ -69,6 +72,10 @@
     <form id="chat-form" autocomplete="off">
       <input id="chat-input" maxlength="120" placeholder="Press Enter to talk to anglers nearby" aria-label="Chat">
     </form>
+    <div id="death-overlay" class="hidden">
+      <div class="big">STRUCK DOWN</div>
+      <div class="sub">The storm revives you in <span id="revive">5s</span>.</div>
+    </div>
   </section>
 </div>
 
