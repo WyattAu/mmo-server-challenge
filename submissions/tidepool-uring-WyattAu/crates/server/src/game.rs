@@ -180,6 +180,8 @@ pub struct World {
     shared: HashMap<usize, Vec<Arc<Vec<u8>>>>,
     /// the STORMFALL_SHARED gate, read once
     shared_cells: bool,
+    /// the STORMFALL_ABLATION=scan gate, read once
+    ablation_scan: bool,
     dead: Vec<bool>,
     revive_at: Vec<u32>,
     cores: Vec<u64>,
@@ -208,13 +210,12 @@ pub struct World {
     world_dirty: bool,
     last_world: Vec<u8>,
     online: usize,
-    // the fanout split (us): build_view vs send_tick, drained per tick
-    t_build_us: u64,
-    t_send_us: u64,
     // the percentile trackers (the lock-free sliding windows): the tick
     // durations + the fanout durations — the jitter profile per 5s window
     tick_tracker: percentile_kit::PercentileTracker<4096>,
     fan_tracker: percentile_kit::PercentileTracker<4096>,
+    sim_tracker: percentile_kit::PercentileTracker<4096>,
+    grid_tracker: percentile_kit::PercentileTracker<4096>,
     /// clients speak UDP (STATE/TICK_END go out unreliably)
     pub udp: bool,
 }
@@ -236,9 +237,6 @@ struct Tl {
     // Stormfall: bobbers of block-cell players (their STATE rides the
     // shared blocks, so tl.sends doesn't carry them)
     bobs_extra: Vec<(u32, (i8, i8))>,
-    // the fanout split (us): build_view vs send_tick per tick window
-    t_build_us: u64,
-    t_send_us: u64,
 }
 
 /// Bobber entries per S_BOBBERS frame (keeps a frame inside one datagram).
@@ -267,6 +265,8 @@ struct FanCtx<'a> {
     /// each frame one datagram-sized Arc) + whether the gate is on
     shared: &'a HashMap<usize, Vec<Arc<Vec<u8>>>>,
     shared_cells: bool,
+    /// the STORMFALL_ABLATION=scan gate, read once (not per view per tick)
+    ablation_scan: bool,
     udp: bool,
 }
 
@@ -301,6 +301,7 @@ impl World {
             // the shared cell-block fanout: ON by default; STORMFALL_SHARED=0
             // folds back to the original single-stream path
             shared_cells: std::env::var("STORMFALL_SHARED").as_deref() != Ok("0"),
+            ablation_scan: std::env::var("STORMFALL_ABLATION").as_deref() == Ok("scan"),
             hp: Vec::new(),
             dead: Vec::new(),
             revive_at: Vec::new(),
@@ -327,10 +328,10 @@ impl World {
             world_dirty: true,
             last_world: Vec::new(),
             online: 0,
-            t_build_us: 0,
-            t_send_us: 0,
             tick_tracker: percentile_kit::PercentileTracker::new(),
             fan_tracker: percentile_kit::PercentileTracker::new(),
+            sim_tracker: percentile_kit::PercentileTracker::new(),
+            grid_tracker: percentile_kit::PercentileTracker::new(),
             udp: false,
         }
     }
@@ -1508,7 +1509,7 @@ impl World {
         }
     }
 
-    fn fanout(&mut self, stats: &NetStats) -> u64 {
+    fn fanout(&mut self, stats: &NetStats) -> (u64, u64, u64) {
         // the tick's broadcast bytes, shared by every connection without copying
         let bcast = Arc::new(std::mem::take(&mut self.bcast));
         let bchunks = if self.udp { crate::udp::chunk_broadcast(&bcast) } else { Vec::new() };
@@ -1532,28 +1533,29 @@ impl World {
             bcast: &bcast,
             shared: &self.shared,
             shared_cells: self.shared_cells,
+            ablation_scan: self.ablation_scan,
             udp: self.udp,
         };
         let players = &self.players;
-        let bytes = self.views
+        let packed = self.views
             .par_iter_mut()
             .enumerate()
             .with_min_len(64)
             .map(|(v, view)| {
                 if !ctx.alive[v] {
-                    return 0u64;
+                    return (0u64, 0u64, 0u64);
                 }
                 let tb = Instant::now();
                 TL.with(|tl| build_view(v, view, &ctx, &mut tl.borrow_mut()));
                 let build_us = tb.elapsed().as_micros() as u64;
-                if std::env::var("STORMFALL_ABLATION").as_deref() == Ok("scan") {
+                if ctx.ablation_scan {
                     // the ablation: the vis scan only — the records and the
                     // datagrams are skipped so the scan cost is isolated
                     view.events.clear();
                     view.out.clear();
                     view.unrel.clear();
                     view.shared.clear();
-                    return 0u64;
+                    return (0, 0, 0);
                 }
                 let p = players[v].as_ref().unwrap();
                 let sh = match &p.shared {
@@ -1564,12 +1566,10 @@ impl World {
                         view.out.clear();
                         view.unrel.clear();
                         view.shared.clear();
-                        TL.with(|tl| {
-                            let mut tl = tl.borrow_mut();
-                            tl.t_build_us += build_us;
-                            tl.t_send_us += ts.elapsed().as_micros() as u64;
-                        });
-                        return n;
+                        // the times return per-view (the rayon workers'
+                        // thread-locals are never drained — the old TL
+                        // accumulation only ever counted the main thread)
+                        return (n, build_us, ts.elapsed().as_micros() as u64);
                     }
                     Peer::Tcp(sh) => sh,
                 };
@@ -1592,22 +1592,16 @@ impl World {
                 }
                 let fresh = o.take_spare();
                 o.push_own(std::mem::replace(&mut view.out, fresh));
-                n
+                (n, build_us, 0)
             })
-            .sum::<u64>();
+            .reduce(|| (0u64, 0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
         if self.udp {
             crate::udp::flush_workers(stats);
         }
-        bytes
+        packed
     }
 
     pub fn end_tick(&mut self) {
-        TL.with(|tl| {
-            self.t_build_us += tl.borrow().t_build_us;
-            self.t_send_us += tl.borrow().t_send_us;
-            tl.borrow_mut().t_build_us = 0;
-            tl.borrow_mut().t_send_us = 0;
-        });
         for i in 0..self.chat_idx.len() {
             self.chat_idx[i] = NONE;
         }
@@ -1912,6 +1906,9 @@ struct Prof {
     worst: Duration,
     late: u64,
     bytes: u64,
+    // the fanout's build/send sums (us, all fanout threads, per window)
+    build_us: u64,
+    send_us: u64,
 }
 
 pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
@@ -1928,7 +1925,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         let t1 = Instant::now();
         w.encode_and_grid();
         let t2 = Instant::now();
-        let bytes = w.fanout(&stats);
+        let (bytes, build_us, send_us) = w.fanout(&stats);
         for io in &ios {
             io.tick_flush();
         }
@@ -1941,18 +1938,22 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         prof.fan += t3 - t2;
         prof.worst = prof.worst.max(t3 - t0);
         prof.bytes += bytes;
+        prof.build_us += build_us;
+        prof.send_us += send_us;
         // the percentile trackers: the tick + the fanout durations (the
         // lock-free records: the jitter profile per 5s window)
         let tick_us = (t3 - t0).as_micros() as f64;
         let fan_us = (t3 - t2).as_micros() as f64;
         w.tick_tracker.record(tick_us);
         w.fan_tracker.record(fan_us);
+        w.sim_tracker.record((t1 - t0).as_micros() as f64);
+        w.grid_tracker.record((t2 - t1).as_micros() as f64);
 
         if last_report.elapsed() >= Duration::from_secs(5) {
             let n = prof.ticks.max(1) as u32;
             let secs = last_report.elapsed().as_secs_f64();
             eprintln!(
-                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | tick p50/p99/p999 {}us/{}us/{}us | live {}B allocs {} | conns +{} -{} slow-kicks {} udp-tx-drops {}",
+                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | tick p50/p99/p999 {}us/{}us/{}us | phases p50/p99 sim {}us/{}us grid {}us/{}us fan {}us/{}us | live {}B allocs {} | conns +{} -{} slow-kicks {} udp-tx-drops {}",
                 w.tick,
                 w.online,
                 (prof.sim / n).as_secs_f64() * 1e3,
@@ -1961,14 +1962,20 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
                 prof.worst.as_secs_f64() * 1e3,
                 prof.late,
                 prof.bytes as f64 / secs / 1e6,
-                w.t_build_us,
-                w.t_send_us,
+                if w.online > 0 { (prof.bytes as f64 / secs / w.online as f64) as u64 } else { 0 },
+                prof.build_us / prof.ticks.max(1),
+                prof.send_us / prof.ticks.max(1),
                 w.tick_tracker.p50().unwrap_or(0.0),
                 w.tick_tracker.p99().unwrap_or(0.0),
                 w.tick_tracker.p999().unwrap_or(0.0),
+                w.sim_tracker.p50().unwrap_or(0.0),
+                w.sim_tracker.p99().unwrap_or(0.0),
+                w.grid_tracker.p50().unwrap_or(0.0),
+                w.grid_tracker.p99().unwrap_or(0.0),
+                w.fan_tracker.p50().unwrap_or(0.0),
+                w.fan_tracker.p99().unwrap_or(0.0),
                 crate::allocator::snapshot().live_bytes,
                 crate::allocator::snapshot().total_allocs,
-                if w.online > 0 { (prof.bytes as f64 / secs / w.online as f64) as u64 } else { 0 },
                 stats.accepted.load(Ordering::Relaxed),
                 stats.closed.load(Ordering::Relaxed),
                 stats.slow_kicks.load(Ordering::Relaxed),
