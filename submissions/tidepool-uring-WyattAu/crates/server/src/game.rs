@@ -298,7 +298,9 @@ impl World {
             warn_victims: Vec::new(),
             tick_allocs: 0,
             shared: HashMap::new(),
-            shared_cells: std::env::var("STORMFALL_SHARED").as_deref() == Ok("1"),
+            // the shared cell-block fanout: ON by default; STORMFALL_SHARED=0
+            // folds back to the original single-stream path
+            shared_cells: std::env::var("STORMFALL_SHARED").as_deref() != Ok("0"),
             hp: Vec::new(),
             dead: Vec::new(),
             revive_at: Vec::new(),
