@@ -395,6 +395,9 @@ struct Out {
     buf: Vec<u8>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     segs: usize,
+    /// Stormfall: the shared cell block — when set, the iovec points at the
+    /// Arc's bytes (no copy) and the datagram is exact-length (segs = 1)
+    shared: Option<Arc<Vec<u8>>>,
 }
 
 #[derive(Default)]
@@ -482,6 +485,10 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     let mut cmsgs: Vec<[u64; 4]> = vec![[0u64; 4]; n];
     let mut msgs: Vec<libc::mmsghdr> = Vec::with_capacity(n);
     let mut segs = Vec::with_capacity(n);
+    // per message: where its iovec run starts and how long it is (a shared
+    // block is TWO iovecs: the per-viewer DATA header + the Arc payload)
+    let mut iov_at: Vec<usize> = Vec::with_capacity(n);
+    let mut iov_n: Vec<usize> = Vec::with_capacity(n);
     for o in q {
         let SocketAddr::V4(v4) = o.addr else { continue };
         addrs.push(libc::sockaddr_in {
@@ -490,15 +497,24 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
             sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(v4.ip().octets()) },
             sin_zero: [0; 8],
         });
-        iovs.push(libc::iovec { iov_base: o.buf.as_ptr() as *mut _, iov_len: o.buf.len() });
-        segs.push(o.segs);
+        iov_at.push(iovs.len());
+        if let Some(a) = &o.shared {
+            iovs.push(libc::iovec { iov_base: o.buf.as_ptr() as *mut _, iov_len: o.buf.len() });
+            iovs.push(libc::iovec { iov_base: a.as_ptr() as *mut _, iov_len: a.len() });
+            iov_n.push(2);
+            segs.push(1);
+        } else {
+            iovs.push(libc::iovec { iov_base: o.buf.as_ptr() as *mut _, iov_len: o.buf.len() });
+            iov_n.push(1);
+            segs.push(o.segs);
+        }
     }
-    for i in 0..iovs.len() {
+    for i in 0..addrs.len() {
         let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
         h.msg_name = &mut addrs[i] as *mut _ as *mut _;
         h.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        h.msg_iov = &mut iovs[i];
-        h.msg_iovlen = 1;
+        h.msg_iov = &mut iovs[iov_at[i]];
+        h.msg_iovlen = iov_n[i];
         if segs[i] > 1 {
             unsafe {
                 h.msg_control = cmsgs[i].as_mut_ptr() as *mut _;
@@ -533,10 +549,21 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
 fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     let (mut dropped, mut bytes) = (0, 0);
     for o in q {
-        for d in o.buf.chunks(DGRAM_MAX) {
-            match sock.send_to(d, o.addr) {
+        if let Some(a) = &o.shared {
+            // one datagram: the per-viewer header + the shared payload
+            let mut d = Vec::with_capacity(o.buf.len() + a.len());
+            d.extend_from_slice(&o.buf);
+            d.extend_from_slice(a);
+            match sock.send_to(&d, o.addr) {
                 Ok(n) => bytes += n,
                 Err(_) => dropped += 1,
+            }
+        } else {
+            for d in o.buf.chunks(DGRAM_MAX) {
+                match sock.send_to(d, o.addr) {
+                    Ok(n) => bytes += n,
+                    Err(_) => dropped += 1,
+                }
             }
         }
     }
@@ -550,19 +577,25 @@ struct Packer {
     nrel_at: usize,
     n: u16,
     segs: usize,
+    // Stormfall: the datagram index offset — the shared path numbers a
+    // tick's datagrams GLOBALLY across the tail, the blocks, and TICK_END
+    seg_base: usize,
     hdr: (u32, u32, u32, u32),
 }
 
 impl Packer {
     fn new(buf: Vec<u8>, hdr: (u32, u32, u32, u32)) -> Self {
-        let mut p = Packer { buf, start: 0, nrel_at: 0, n: 0, segs: 0, hdr };
+        Self::new_at(buf, hdr, 0)
+    }
+    fn new_at(buf: Vec<u8>, hdr: (u32, u32, u32, u32), seg_base: usize) -> Self {
+        let mut p = Packer { buf, start: 0, nrel_at: 0, n: 0, segs: 0, seg_base, hdr };
         p.open();
         p
     }
     fn open(&mut self) {
         self.start = self.buf.len();
         let (s, a, t, r) = self.hdr;
-        self.nrel_at = put_data_header(&mut self.buf, s, a, t, r, self.segs as u8, 0);
+        self.nrel_at = put_data_header(&mut self.buf, s, a, t, r, self.seg_base.wrapping_add(self.segs) as u8, 0);
         self.n = 0;
         self.segs += 1;
     }
@@ -623,13 +656,52 @@ impl Packer {
             }
         }
     }
-    fn finish(mut self) -> (Vec<u8>, usize) {
+    fn finish(mut self, nseg: u8) -> (Vec<u8>, usize) {
         set_nrel(&mut self.buf, self.nrel_at, self.n);
         // now we know how many datagrams this tick took
         for k in 0..self.segs {
-            self.buf[k * DGRAM_MAX + NSEG_AT] = self.segs as u8;
+            self.buf[k * DGRAM_MAX + NSEG_AT] = nseg;
         }
         (self.buf, self.segs)
+    }
+}
+
+/// Push a packed datagram stream (the push/slice logic shared by the tail
+/// and the TICK_END packs).
+fn push_out(tx: &mut Tx, s: &Session, buf: Vec<u8>, segs: usize, stats: &NetStats) {
+    if segs <= MAX_SEGS {
+        tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf, segs, shared: None }, stats);
+    } else {
+        // too many segments for one message: send in slices
+        for chunk in buf.chunks(MAX_SEGS * DGRAM_MAX) {
+            let segs = chunk.len().div_ceil(DGRAM_MAX);
+            let mut b = tx.buf();
+            b.extend_from_slice(chunk);
+            tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf: b, segs, shared: None }, stats);
+        }
+        tx.pool.push(buf);
+    }
+}
+
+/// Cut the trailing TICK_END frame off the unrel buffer: the shared path
+/// sends it as the tick's LAST datagram, after the blocks. The client
+/// releases a tick's snapshot only when every datagram has arrived, and
+/// drops anything for an already-released tick as stale — so the block
+/// STATE records must precede the tick's TICK_END on the wire.
+fn split_tick_end(unrel: &[u8]) -> (Option<Vec<u8>>, &[u8]) {
+    let mut p = 0usize;
+    let (mut last_start, mut last_op) = (0usize, 0u8);
+    while p + 3 <= unrel.len() {
+        let len = 2 + u16::from_le_bytes([unrel[p], unrel[p + 1]]) as usize;
+        last_start = p;
+        last_op = unrel[p + 2];
+        p += len;
+    }
+    if p == unrel.len() && last_op == tide::proto::S_TICK_END {
+        (Some(unrel[last_start..].to_vec()), &unrel[..last_start])
+    } else {
+        // no TICK_END tail: send the buffer as-is
+        (None, unrel)
     }
 }
 
@@ -637,7 +709,7 @@ impl Packer {
 /// (`events`, the shared broadcast chunks, `rel`) are added to the client's
 /// resend queue, then everything due goes out with the unreliable snapshot.
 /// Returns the bytes queued.
-pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], rel: &[u8], unrel: &[u8], tick: u32, stats: &NetStats) -> u64 {
+pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[Arc<Vec<u8>>], rel: &[u8], unrel: &[u8], tick: u32, stats: &NetStats) -> u64 {
     let mut st = s.st.lock().unwrap();
     let st = &mut *st;
     let add = |st: &mut SessState, body: Body| {
@@ -660,6 +732,39 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], rel: &[u8],
     let hdr = (s.id, st.recv_next, tick, st.next_seq);
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
+        let hdr = (s.id, st.recv_next, tick, st.next_seq);
+        if shared.is_empty() {
+            // the original single stream: rel frames then unrel frames,
+            // interleaved across DGRAM_MAX datagrams, nseg = the stream's
+            // own count
+            let mut pk = Packer::new(tx.buf(), hdr);
+            for m in st.out.iter_mut() {
+                if m.sent_tick != NEVER && tick.wrapping_sub(m.sent_tick) < RESEND_TICKS {
+                    continue;
+                }
+                pk.rel(m.seq, m.body.bytes());
+                m.sent_tick = tick;
+            }
+            pk.unrel(unrel);
+            let nseg = pk.segs.min(255) as u8;
+            let (buf, segs) = pk.finish(nseg);
+            let total = buf.len() as u64;
+            push_out(tx, s, buf, segs, stats);
+            return total;
+        }
+        // Stormfall shared path. The client reassembles a tick's snapshot
+        // from ALL the tick's K_DATA datagrams (a parts array sized nseg,
+        // released only when every segment has arrived; anything for an
+        // already-released tick is stale). So the tick's datagrams are
+        // numbered GLOBALLY — seg 0..N-1, nseg = N — across three phases:
+        // [tail: rel + STATE] -> [blocks] -> [TICK_END]. The order also
+        // satisfies the parse rules: the enters INFO (rel, streamed on
+        // arrival) precedes the block STATE records, and every STATE
+        // record precedes the tick's TICK_END ("a record only counts if
+        // it arrives before its tick is closed"). Each block datagram is
+        // a per-viewer 21-byte DATA header + the shared Arc's frames,
+        // sent as one 2-iovec message — the payload is never copied.
+        let (te, unrel_state) = split_tick_end(unrel);
         let mut pk = Packer::new(tx.buf(), hdr);
         for m in st.out.iter_mut() {
             if m.sent_tick != NEVER && tick.wrapping_sub(m.sent_tick) < RESEND_TICKS {
@@ -668,20 +773,38 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], rel: &[u8],
             pk.rel(m.seq, m.body.bytes());
             m.sent_tick = tick;
         }
-        pk.unrel(unrel);
-        let (buf, segs) = pk.finish();
-        let total = buf.len() as u64;
-        if segs <= MAX_SEGS {
-            tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf, segs }, stats);
-        } else {
-            // too many segments for one message: send in slices
-            for chunk in buf.chunks(MAX_SEGS * DGRAM_MAX) {
-                let segs = chunk.len().div_ceil(DGRAM_MAX);
-                let mut b = tx.buf();
-                b.extend_from_slice(chunk);
-                tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf: b, segs }, stats);
-            }
+        pk.unrel(unrel_state);
+        let tail_packed = pk.segs;
+        let tail_frames = pk.n;
+        // collapse an empty tail (no rel frames, no STATE records)
+        let tail_empty = tail_packed == 1 && tail_frames == 0 && unrel_state.is_empty();
+        let sb = shared.len();
+        let te_segs = usize::from(te.is_some());
+        let n_total = (if tail_empty { 0 } else { tail_packed }) + sb + te_segs;
+        let nseg = n_total.min(255) as u8;
+        let (buf, tail_segs) = pk.finish(nseg);
+        let mut total = 0u64;
+        if tail_empty {
             tx.pool.push(buf);
+        } else {
+            total += buf.len() as u64;
+            push_out(tx, s, buf, tail_segs, stats);
+        }
+        // the blocks: per-viewer DATA header (nrel = 0), payload by iovec
+        let blk_base = if tail_empty { 0 } else { tail_segs };
+        for (i, blk) in shared.iter().enumerate() {
+            let mut h = tx.buf();
+            put_data_header(&mut h, s.id, st.recv_next, tick, st.next_seq, (blk_base + i) as u8, nseg);
+            total += blk.len() as u64;
+            tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf: h, segs: 1, shared: Some(blk.clone()) }, stats);
+        }
+        // TICK_END: the tick's last datagram
+        if let Some(te) = te {
+            let mut pk = Packer::new_at(tx.buf(), hdr, blk_base + sb);
+            pk.unrel(&te);
+            let (buf, segs) = pk.finish(nseg);
+            total += buf.len() as u64;
+            push_out(tx, s, buf, segs, stats);
         }
         total
     })

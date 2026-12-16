@@ -97,6 +97,9 @@ struct View {
     out: Vec<u8>,
     unrel: Vec<u8>,  // UDP only: STATE + TICK_END, sent unreliably
     events: Vec<u8>, // self events produced during the sim phase
+    /// Stormfall: this tick's shared cell blocks — Arc references handed to
+    /// send_tick (the sendmmsg iovecs point at the Arc bytes: no copy)
+    shared: Vec<Arc<Vec<u8>>>,
 }
 
 struct Grid {
@@ -169,6 +172,14 @@ pub struct World {
     warn_victims: Vec<usize>,
     /// Stormfall: the per-tick allocation counter (the Budget guard)
     tick_allocs: u64,
+    /// Stormfall: the shared cell-block STATE datagrams — per populated
+    /// cell, its complete STATE frames (each one datagram-sized Arc), built
+    /// after the grid build, consumed by every viewer whose AOI includes
+    /// the cell (the fanout's record packing divided by the viewers-per-
+    /// cell count). AB-gated: STORMFALL_SHARED=1.
+    shared: HashMap<usize, Vec<Arc<Vec<u8>>>>,
+    /// the STORMFALL_SHARED gate, read once
+    shared_cells: bool,
     dead: Vec<bool>,
     revive_at: Vec<u32>,
     cores: Vec<u64>,
@@ -222,6 +233,9 @@ struct Tl {
     enters: Vec<u32>,
     chat_from: Vec<u32>,
     bobs: Vec<(u32, (i8, i8))>,
+    // Stormfall: bobbers of block-cell players (their STATE rides the
+    // shared blocks, so tl.sends doesn't carry them)
+    bobs_extra: Vec<(u32, (i8, i8))>,
     // the fanout split (us): build_view vs send_tick per tick window
     t_build_us: u64,
     t_send_us: u64,
@@ -249,6 +263,10 @@ struct FanCtx<'a> {
     bob: &'a [(i8, i8)],
     grid: &'a Grid,
     bcast: &'a Arc<Vec<u8>>,
+    /// Stormfall: the shared cell-block STATE datagrams (cell -> its frames,
+    /// each frame one datagram-sized Arc) + whether the gate is on
+    shared: &'a HashMap<usize, Vec<Arc<Vec<u8>>>>,
+    shared_cells: bool,
     udp: bool,
 }
 
@@ -279,6 +297,8 @@ impl World {
             drops: Vec::new(),
             warn_victims: Vec::new(),
             tick_allocs: 0,
+            shared: HashMap::new(),
+            shared_cells: std::env::var("STORMFALL_SHARED").as_deref() == Ok("1"),
             hp: Vec::new(),
             dead: Vec::new(),
             revive_at: Vec::new(),
@@ -1379,6 +1399,15 @@ impl World {
         }));
         gr.keys.par_sort_unstable();
         let keys = &gr.keys;
+        // Stormfall: the cell-block STATE datagrams — each 25-unit cell's
+        // records packed into complete STATE frames (an Arc per cell), shared
+        // by every viewer whose AOI includes the cell. The per-viewer record
+        // copies are eliminated: the fanout hands out Arc clones of the
+        // cell blocks instead of copying 13-byte records per viewer. The
+        // byte budget is unchanged (the same records, the same recipients);
+        // the CPU (the packing) is divided by the viewers-per-cell count.
+        // AB-gated: STORMFALL_SHARED=1 (read once at construction).
+        let shared_cells = self.shared_cells;
         gr.items.clear();
         gr.items.par_extend(keys.par_iter().map(|k| *k as u32));
         // the cell-ordered records: the same order as the grid's items —
@@ -1428,6 +1457,53 @@ impl World {
                 *s = j as u32;
             }
         });
+        // Stormfall: the shared cell-block STATE datagrams (AB-gated:
+        // STORMFALL_SHARED=1) — each populated cell's records packed into
+        // complete STATE frames in one Arc, consumed by every viewer whose
+        // AOI includes the cell (the fanout's packing divided by the
+        // viewers-per-cell count). Runs AFTER gr.start is rebuilt — the
+        // offsets must be this tick's, not the previous tick's (the
+        // stale-start panic: index == items.len() the first tick a death
+        // shrinks the alive set).
+        if shared_cells {
+            self.shared.clear();
+            // each frame: 3B hdr + 4B tick + 2B count + 13B/record; 100
+            // records = 1309B <= DGRAM_MAX — one frame per datagram Arc
+            const REC_PER_DG: usize = 100;
+            let tick = self.tick;
+            let (recs, items) = (&self.recs, &gr.items);
+            // cells smaller than SHARED_MIN_REC don't get blocks: a
+            // 1-record block costs a full datagram (~28B headers + 9B
+            // frame) on the wire vs 13B packed into the viewer's tail —
+            // a net LOSS at sparse density. The scan's use_block checks
+            // the same threshold (it must: it skips tl.sends for block
+            // cells), so the two stay consistent by construction.
+            const SHARED_MIN_REC: usize = 3;
+            for ci in 0..GRID * GRID {
+                let a = gr.start[ci] as usize;
+                let b = gr.start[ci + 1] as usize;
+                if b - a < SHARED_MIN_REC {
+                    continue;
+                }
+                let mut frames = Vec::new();
+                let mut k = a;
+                while k < b {
+                    let cnt = (b - k).min(REC_PER_DG);
+                    let mut out = Vec::with_capacity(cnt * STATE_RECORD + 16);
+                    let st = &mut out;
+                    let at = begin(st, S_STATE);
+                    st.u32(tick).u16(cnt as u16);
+                    for kk in k..k + cnt {
+                        let q = items[kk] as usize;
+                        st.extend_from_slice(&recs[q]);
+                    }
+                    end(st, at);
+                    frames.push(Arc::new(out));
+                    k += cnt;
+                }
+                self.shared.insert(ci, frames);
+            }
+        }
     }
 
     fn fanout(&mut self, stats: &NetStats) -> u64 {
@@ -1452,6 +1528,8 @@ impl World {
             bob: &self.bob,
             grid: &self.grid,
             bcast: &bcast,
+            shared: &self.shared,
+            shared_cells: self.shared_cells,
             udp: self.udp,
         };
         let players = &self.players;
@@ -1472,16 +1550,18 @@ impl World {
                     view.events.clear();
                     view.out.clear();
                     view.unrel.clear();
+                    view.shared.clear();
                     return 0u64;
                 }
                 let p = players[v].as_ref().unwrap();
                 let sh = match &p.shared {
                     Peer::Udp(s) => {
                         let ts = Instant::now();
-                        let n = crate::udp::send_tick(s, &view.events, &bchunks, &view.out, &view.unrel, ctx.tick, stats);
+                        let n = crate::udp::send_tick(s, &view.events, &bchunks, &view.shared, &view.out, &view.unrel, ctx.tick, stats);
                         view.events.clear();
                         view.out.clear();
                         view.unrel.clear();
+                        view.shared.clear();
                         TL.with(|tl| {
                             let mut tl = tl.borrow_mut();
                             tl.t_build_us += build_us;
@@ -1553,10 +1633,13 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
     tl.sends.clear();
     tl.enters.clear();
     tl.chat_from.clear();
+    tl.bobs_extra.clear();
     view.vis_new.clear();
+    view.shared.clear();
 
     let (vx, vy) = (c.xs[v], c.ys[v]);
     let tick = c.tick;
+    let blocks = c.shared_cells && c.udp;
     const R: f32 = AOI_KEEP;
     let (_, y0) = cell_xy(0.0, (vy - R).max(0.0));
     let (_, y1) = cell_xy(0.0, (vy + R).max(0.0));
@@ -1576,35 +1659,102 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
         let a = g.start[row + x0] as usize;
         let b = g.start[row + x1 + 1] as usize;
         let (items, px, py, gid, fl) = (&g.items[a..b], &g.px[a..b], &g.py[a..b], &g.gid[a..b], &g.fl[a..b]);
-        for k in 0..items.len() {
-            // everything here is read in order from the grid, except one
-            // stamp per player in range
-            let dx = px[k] - vx;
-            let dy = py[k] - vy;
-            let d2 = dx * dx + dy * dy;
-            if d2 > AOI_KEEP * AOI_KEEP {
+        // per cell: the whole-cell block branches. A cell whose farthest
+        // corner is within NEAR sends ALL its records to this viewer every
+        // tick by the near mandate — the shared block is exact (no
+        // over-share). A cell fully inside the AOI whose CELL is due (the
+        // per-cell far rotation: tick+cell % FAR_EVERY) sends all its
+        // records on the due tick — the same average rate as the per-player
+        // rotation, viewer-independent, so every viewer shares the block.
+        // Cells straddling the NEAR/AOI boundary keep the per-player path.
+        for cx in x0..=x1 {
+            let ci = row + cx;
+            let ca = g.start[ci] as usize - a;
+            let cb = g.start[ci + 1] as usize - a;
+            if ca == cb {
                 continue;
             }
-            let q = items[k] as usize;
-            if q == v {
+            let use_block = blocks && {
+                // the FARTHEST corner of the cell: every player inside the
+                // cell is then within the tier bound — the nearest-corner
+                // version over-shared the boundary cells (284 records
+                // beyond 155u, 0.6% over-share)
+                let (cl, cr) = (cx as f32 * CELL, (cx + 1) as f32 * CELL);
+                let (ct, cbo) = (gy as f32 * CELL, (gy + 1) as f32 * CELL);
+                let fx = if vx < cl { cr - vx } else if vx > cr { vx - cl } else { (vx - cl).max(cr - vx) };
+                let fy = if vy < ct { cbo - vy } else if vy > cbo { vy - ct } else { (vy - ct).max(cbo - vy) };
+                let far2 = fx * fx + fy * fy;
+                (far2 <= NEAR * NEAR
+                    || (far2 <= AOI * AOI && tick.wrapping_add(ci as u32) % FAR_EVERY == 0))
+                    && cb - ca >= 3
+            };
+            if use_block {
+                if let Some(fr) = c.shared.get(&ci) {
+                    view.shared.extend(fr.iter().cloned());
+                }
+                for k in ca..cb {
+                    // block cells are entirely inside NEAR or AOI: the d2
+                    // checks below can't fire, kept as a safety net
+                    let dx = px[k] - vx;
+                    let dy = py[k] - vy;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > AOI_KEEP * AOI_KEEP {
+                        continue;
+                    }
+                    let q = items[k] as usize;
+                    if q == v {
+                        continue;
+                    }
+                    let id = gid[k];
+                    let seen = tl.stamp[q] == was | id as u64;
+                    if !seen && d2 > AOI * AOI {
+                        continue;
+                    }
+                    tl.stamp[q] = kept | id as u64;
+                    view.vis_new.push((q as u32, id));
+                    if !seen {
+                        tl.enters.push(q as u32);
+                    }
+                    if fl[k] & FL_CHAT != 0 && d2 <= AOI * AOI {
+                        tl.chat_from.push(q as u32);
+                    }
+                    let bb = c.bob[q];
+                    if bb != (0, 0) {
+                        tl.bobs_extra.push((id, bb));
+                    }
+                }
                 continue;
             }
-            let id = gid[k];
-            let seen = tl.stamp[q] == was | id as u64;
-            if !seen && d2 > AOI * AOI {
-                continue;
-            }
-            tl.stamp[q] = kept | id as u64;
-            view.vis_new.push((q as u32, id));
-            let f = fl[k];
-            if !seen {
-                tl.enters.push(q as u32);
-                tl.sends.push(q as u32);
-            } else if d2 <= NEAR * NEAR || f & (FL_CHANGED | FL_DUE) != 0 {
-                tl.sends.push(q as u32);
-            }
-            if f & FL_CHAT != 0 && d2 <= AOI * AOI {
-                tl.chat_from.push(q as u32);
+            for k in ca..cb {
+                // everything here is read in order from the grid, except one
+                // stamp per player in range
+                let dx = px[k] - vx;
+                let dy = py[k] - vy;
+                let d2 = dx * dx + dy * dy;
+                if d2 > AOI_KEEP * AOI_KEEP {
+                    continue;
+                }
+                let q = items[k] as usize;
+                if q == v {
+                    continue;
+                }
+                let id = gid[k];
+                let seen = tl.stamp[q] == was | id as u64;
+                if !seen && d2 > AOI * AOI {
+                    continue;
+                }
+                tl.stamp[q] = kept | id as u64;
+                view.vis_new.push((q as u32, id));
+                let f = fl[k];
+                if !seen {
+                    tl.enters.push(q as u32);
+                    tl.sends.push(q as u32);
+                } else if d2 <= NEAR * NEAR || f & (FL_CHANGED | FL_DUE) != 0 {
+                    tl.sends.push(q as u32);
+                }
+                if f & FL_CHAT != 0 && d2 <= AOI * AOI {
+                    tl.chat_from.push(q as u32);
+                }
             }
         }
     }
@@ -1666,6 +1816,8 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
                 tl.bobs.push((c.ids[q as usize], b));
             }
         }
+        tl.bobs.extend(tl.bobs_extra.iter().copied());
+        tl.bobs_extra.clear();
         for chunk in tl.bobs.chunks(BOBBERS_MAX) {
             let a = begin(st, S_BOBBERS);
             st.u32(tick).u16(chunk.len() as u16);
