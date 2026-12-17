@@ -298,9 +298,14 @@ impl World {
             warn_victims: Vec::new(),
             tick_allocs: 0,
             shared: HashMap::new(),
-            // the shared cell-block fanout: ON by default; STORMFALL_SHARED=0
-            // folds back to the original single-stream path
-            shared_cells: std::env::var("STORMFALL_SHARED").as_deref() != Ok("0"),
+            // the shared cell-block fanout: OFF by default — at 1000 bots
+            // the per-viewer block entries (the DATA header + the sendmmsg
+            // entry each) cost more than the record copies they save
+            // (tick p50 10.9ms vs 7.4ms for the packed path). The redesign
+            // that flips the economics is row-run packing (consecutive
+            // cells per datagram: ~4-8 entries per viewer instead of
+            // ~10-30). STORMFALL_SHARED=1 opts in to the current form.
+            shared_cells: std::env::var("STORMFALL_SHARED").as_deref() == Ok("1"),
             ablation_scan: std::env::var("STORMFALL_ABLATION").as_deref() == Ok("scan"),
             hp: Vec::new(),
             dead: Vec::new(),
