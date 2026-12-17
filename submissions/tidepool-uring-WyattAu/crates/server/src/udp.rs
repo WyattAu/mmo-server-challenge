@@ -395,9 +395,10 @@ struct Out {
     buf: Vec<u8>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     segs: usize,
-    /// Stormfall: the shared cell block — when set, the iovec points at the
-    /// Arc's bytes (no copy) and the datagram is exact-length (segs = 1)
-    shared: Option<Arc<Vec<u8>>>,
+    /// Stormfall: the shared row-run block — when set, the iovec points
+    /// INTO the Arc at [start, end) (no copy), exact-length datagram
+    /// (segs = 1)
+    shared: Option<(Arc<Vec<u8>>, u32, u32)>,
 }
 
 #[derive(Default)]
@@ -498,9 +499,10 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
             sin_zero: [0; 8],
         });
         iov_at.push(iovs.len());
-        if let Some(a) = &o.shared {
+        if let Some((a, st, en)) = &o.shared {
             iovs.push(libc::iovec { iov_base: o.buf.as_ptr() as *mut _, iov_len: o.buf.len() });
-            iovs.push(libc::iovec { iov_base: a.as_ptr() as *mut _, iov_len: a.len() });
+            let ptr = unsafe { a.as_ptr().add(*st as usize) };
+            iovs.push(libc::iovec { iov_base: ptr as *mut _, iov_len: (*en - *st) as usize });
             iov_n.push(2);
             segs.push(1);
         } else {
@@ -549,11 +551,11 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
 fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     let (mut dropped, mut bytes) = (0, 0);
     for o in q {
-        if let Some(a) = &o.shared {
-            // one datagram: the per-viewer header + the shared payload
-            let mut d = Vec::with_capacity(o.buf.len() + a.len());
+        if let Some((a, st, en)) = &o.shared {
+            // one datagram: the per-viewer header + the shared payload span
+            let mut d = Vec::with_capacity(o.buf.len() + (*en - *st) as usize);
             d.extend_from_slice(&o.buf);
-            d.extend_from_slice(a);
+            d.extend_from_slice(&a[*st as usize..*en as usize]);
             match sock.send_to(&d, o.addr) {
                 Ok(n) => bytes += n,
                 Err(_) => dropped += 1,
@@ -709,7 +711,7 @@ fn split_tick_end(unrel: &[u8]) -> (Option<Vec<u8>>, &[u8]) {
 /// (`events`, the shared broadcast chunks, `rel`) are added to the client's
 /// resend queue, then everything due goes out with the unreliable snapshot.
 /// Returns the bytes queued.
-pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[Arc<Vec<u8>>], rel: &[u8], unrel: &[u8], tick: u32, stats: &NetStats) -> u64 {
+pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(Arc<Vec<u8>>, u32, u32)], rel: &[u8], unrel: &[u8], tick: u32, stats: &NetStats) -> u64 {
     let mut st = s.st.lock().unwrap();
     let st = &mut *st;
     let add = |st: &mut SessState, body: Body| {
@@ -792,11 +794,11 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[A
         }
         // the blocks: per-viewer DATA header (nrel = 0), payload by iovec
         let blk_base = if tail_empty { 0 } else { tail_segs };
-        for (i, blk) in shared.iter().enumerate() {
+        for (i, (blk, st_span, en)) in shared.iter().enumerate() {
             let mut h = tx.buf();
             put_data_header(&mut h, s.id, st.recv_next, tick, st.next_seq, (blk_base + i) as u8, nseg);
-            total += blk.len() as u64;
-            tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf: h, segs: 1, shared: Some(blk.clone()) }, stats);
+            total += (*en - *st_span) as u64;
+            tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf: h, segs: 1, shared: Some((blk.clone(), *st_span, *en)) }, stats);
         }
         // TICK_END: the tick's last datagram
         if let Some(te) = te {

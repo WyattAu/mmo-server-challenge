@@ -97,9 +97,10 @@ struct View {
     out: Vec<u8>,
     unrel: Vec<u8>,  // UDP only: STATE + TICK_END, sent unreliably
     events: Vec<u8>, // self events produced during the sim phase
-    /// Stormfall: this tick's shared cell blocks — Arc references handed to
-    /// send_tick (the sendmmsg iovecs point at the Arc bytes: no copy)
-    shared: Vec<Arc<Vec<u8>>>,
+    /// Stormfall: this tick's shared row-run blocks — (Arc, byte start,
+    /// byte end) handed to send_tick; the sendmmsg iovec points INTO the
+    /// Arc at the viewer's contiguous span (no copy)
+    shared: Vec<(Arc<Vec<u8>>, u32, u32)>,
 }
 
 struct Grid {
@@ -172,12 +173,14 @@ pub struct World {
     warn_victims: Vec<usize>,
     /// Stormfall: the per-tick allocation counter (the Budget guard)
     tick_allocs: u64,
-    /// Stormfall: the shared cell-block STATE datagrams — per populated
-    /// cell, its complete STATE frames (each one datagram-sized Arc), built
-    /// after the grid build, consumed by every viewer whose AOI includes
-    /// the cell (the fanout's record packing divided by the viewers-per-
-    /// cell count). AB-gated: STORMFALL_SHARED=1.
-    shared: HashMap<usize, Vec<Arc<Vec<u8>>>>,
+    /// Stormfall: the shared row-run STATE datagrams — per row, the
+    /// populated cells' complete STATE frames packed in x-order into
+    /// datagram-sized Arcs, with each frame's byte span. A viewer takes a
+    /// CONTIGUOUS sub-range (its fully-inside cells are consecutive in x),
+    /// so one datagram covers a whole run of cells and the per-viewer
+    /// entry count drops from per-cell (~10-30) to per-row (~2-6).
+    /// AB-gated: STORMFALL_SHARED=1.
+    shared: Vec<RowBlocks>,
     /// the STORMFALL_SHARED gate, read once
     shared_cells: bool,
     /// the STORMFALL_ABLATION=scan gate, read once
@@ -243,6 +246,18 @@ struct Tl {
 const BOBBERS_MAX: usize = 200;
 
 /// Read-only view of the world for the parallel fan-out.
+/// One grid row's shared STATE payload: the packed frame Arcs and, per
+/// frame chunk, the (cell x, byte start, byte end, arc) span. A viewer's
+/// block datagram = the DATA header + the bytes from its first to its
+/// last in-range frame — one contiguous iovec slice, no copy.
+#[derive(Default)]
+struct RowBlocks {
+    arcs: Vec<Arc<Vec<u8>>>,
+    cells: Vec<(u16, u32, u32, u32)>,
+}
+
+const ROW_ARC_MAX: usize = 1379; // DGRAM_MAX - 21B DATA header
+
 struct FanCtx<'a> {
     tick: u32,
     alive: &'a [bool],
@@ -261,9 +276,8 @@ struct FanCtx<'a> {
     bob: &'a [(i8, i8)],
     grid: &'a Grid,
     bcast: &'a Arc<Vec<u8>>,
-    /// Stormfall: the shared cell-block STATE datagrams (cell -> its frames,
-    /// each frame one datagram-sized Arc) + whether the gate is on
-    shared: &'a HashMap<usize, Vec<Arc<Vec<u8>>>>,
+    /// Stormfall: the row-run STATE payloads, indexed by grid row
+    shared: &'a [RowBlocks],
     shared_cells: bool,
     /// the STORMFALL_ABLATION=scan gate, read once (not per view per tick)
     ablation_scan: bool,
@@ -297,7 +311,7 @@ impl World {
             drops: Vec::new(),
             warn_victims: Vec::new(),
             tick_allocs: 0,
-            shared: HashMap::new(),
+            shared: (0..GRID).map(|_| RowBlocks::default()).collect(),
             // the shared cell-block fanout: OFF by default — at 1000 bots
             // the per-viewer block entries (the DATA header + the sendmmsg
             // entry each) cost more than the record copies they save
@@ -1465,51 +1479,60 @@ impl World {
                 *s = j as u32;
             }
         });
-        // Stormfall: the shared cell-block STATE datagrams (AB-gated:
-        // STORMFALL_SHARED=1) — each populated cell's records packed into
-        // complete STATE frames in one Arc, consumed by every viewer whose
-        // AOI includes the cell (the fanout's packing divided by the
-        // viewers-per-cell count). Runs AFTER gr.start is rebuilt — the
+        // Stormfall: the row-run shared STATE payload (AB-gated:
+        // STORMFALL_SHARED=1). Built AFTER gr.start is rebuilt — the
         // offsets must be this tick's, not the previous tick's (the
-        // stale-start panic: index == items.len() the first tick a death
-        // shrinks the alive set).
+        // stale-start panic: index == items.len() the first tick a
+        // death shrinks the alive set).
         if shared_cells {
-            self.shared.clear();
-            // each frame: 3B hdr + 4B tick + 2B count + 13B/record; 100
-            // records = 1309B <= DGRAM_MAX — one frame per datagram Arc
-            const REC_PER_DG: usize = 100;
+            // ROW-RUN PACKING: per grid row, the populated cells' records
+            // become complete STATE frames packed in x-order into Arcs of
+            // ROW_ARC_MAX bytes (an Arc = one datagram's payload behind a
+            // per-viewer 21-byte DATA header). A viewer's fully-inside
+            // cells are CONSECUTIVE in x, so its block is one contiguous
+            // byte span of one of these Arcs — one sendmmsg entry covers a
+            // whole run of cells, which is what makes the shared path
+            // cheaper than the record copies it replaces.
+            const REC_PER_DG: usize = 100; // 9B hdr + 1300B <= ROW_ARC_MAX
             let tick = self.tick;
             let (recs, items) = (&self.recs, &gr.items);
-            // cells smaller than SHARED_MIN_REC don't get blocks: a
-            // 1-record block costs a full datagram (~28B headers + 9B
-            // frame) on the wire vs 13B packed into the viewer's tail —
-            // a net LOSS at sparse density. The scan's use_block checks
-            // the same threshold (it must: it skips tl.sends for block
-            // cells), so the two stay consistent by construction.
-            const SHARED_MIN_REC: usize = 3;
-            for ci in 0..GRID * GRID {
-                let a = gr.start[ci] as usize;
-                let b = gr.start[ci + 1] as usize;
-                if b - a < SHARED_MIN_REC {
-                    continue;
-                }
-                let mut frames = Vec::new();
-                let mut k = a;
-                while k < b {
-                    let cnt = (b - k).min(REC_PER_DG);
-                    let mut out = Vec::with_capacity(cnt * STATE_RECORD + 16);
-                    let st = &mut out;
-                    let at = begin(st, S_STATE);
-                    st.u32(tick).u16(cnt as u16);
-                    for kk in k..k + cnt {
-                        let q = items[kk] as usize;
-                        st.extend_from_slice(&recs[q]);
+            for rb in self.shared.iter_mut() {
+                rb.arcs.clear();
+                rb.cells.clear();
+            }
+            for gy in 0..GRID {
+                let row = gy * GRID;
+                let rb = &mut self.shared[gy];
+                let mut cur: Vec<u8> = Vec::new();
+                for cx in 0..GRID {
+                    let ci = row + cx;
+                    let a = gr.start[ci] as usize;
+                    let b = gr.start[ci + 1] as usize;
+                    if a == b {
+                        continue;
                     }
-                    end(st, at);
-                    frames.push(Arc::new(out));
-                    k += cnt;
+                    let mut k = a;
+                    while k < b {
+                        let cnt = (b - k).min(REC_PER_DG);
+                        let frame_len = 9 + cnt * STATE_RECORD;
+                        if cur.len() + frame_len > ROW_ARC_MAX {
+                            rb.arcs.push(Arc::new(std::mem::take(&mut cur)));
+                        }
+                        let start = cur.len() as u32;
+                        let at = begin(&mut cur, S_STATE);
+                        cur.u32(tick).u16(cnt as u16);
+                        for kk in k..k + cnt {
+                            let q = items[kk] as usize;
+                            cur.extend_from_slice(&recs[q]);
+                        }
+                        end(&mut cur, at);
+                        rb.cells.push((cx as u16, start, cur.len() as u32, rb.arcs.len() as u32));
+                        k += cnt;
+                    }
                 }
-                self.shared.insert(ci, frames);
+                if !cur.is_empty() {
+                    rb.arcs.push(Arc::new(cur));
+                }
             }
         }
     }
@@ -1660,14 +1683,46 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
         let a = g.start[row + x0] as usize;
         let b = g.start[row + x1 + 1] as usize;
         let (items, px, py, gid, fl) = (&g.items[a..b], &g.px[a..b], &g.py[a..b], &g.gid[a..b], &g.fl[a..b]);
-        // per cell: the whole-cell block branches. A cell whose farthest
-        // corner is within NEAR sends ALL its records to this viewer every
-        // tick by the near mandate — the shared block is exact (no
-        // over-share). A cell fully inside the AOI whose CELL is due (the
-        // per-cell far rotation: tick+cell % FAR_EVERY) sends all its
-        // records on the due tick — the same average rate as the per-player
-        // rotation, viewer-independent, so every viewer shares the block.
-        // Cells straddling the NEAR/AOI boundary keep the per-player path.
+        // ROW-RUN BLOCK RANGE: the cells whose FARTHEST corner is inside a
+        // tier bound form a CONTIGUOUS x-range of this row (the distance
+        // grows monotonically away from the viewer), so the whole range is
+        // one contiguous byte span of the row's packed Arc. Inside NEAR the
+        // range is taken every tick (the near mandate); past NEAR it is
+        // taken when the ROW is due (tick+row % FAR_EVERY — the same >=5Hz
+        // average as the per-player rotation, viewer-independent). On a due
+        // tick the far range is the superset: the near cells ride it too
+        // (they are sent every tick regardless — no over-share). The
+        // range's record count must clear a floor: a datagram's fixed cost
+        // (21B DATA header + 28B UDP/IP) is only paid off by enough
+        // records. Cells outside the range keep the exact per-player path.
+        let mut range: Option<(usize, usize)> = None;
+        if blocks {
+            let (ct, cbo) = (gy as f32 * CELL, (gy + 1) as f32 * CELL);
+            let fy = if vy < ct { cbo - vy } else if vy > cbo { vy - ct } else { (vy - ct).max(cbo - vy) };
+            let fy2 = fy * fy;
+            let due = tick.wrapping_add(gy as u32) % FAR_EVERY == 0;
+            let bound = if due { AOI * AOI } else { NEAR * NEAR };
+            if fy2 <= bound {
+                let dx = (bound - fy2).sqrt();
+                let xa = ((vx - dx) / CELL).ceil().max(0.0) as usize;
+                // floor, not ceil: the cell's RIGHT edge ((xb+1)*CELL)
+                // must stay <= hi, or the boundary cell leaks records past
+                // the AOI (the 8-too-far residual)
+                let xbi = ((vx + dx) / CELL).floor() as i64 - 1;
+                if xbi >= 0 {
+                    let xa = xa.max(x0);
+                    let xb = (xbi as usize).min(x1).max(xa);
+                    let mut recs_in = 0usize;
+                    for c2 in xa..=xb {
+                        let ci2 = row + c2;
+                        recs_in += (g.start[ci2 + 1] - g.start[ci2]) as usize;
+                    }
+                    if recs_in >= 6 && xa <= xb {
+                        range = Some((xa, xb));
+                    }
+                }
+            }
+        }
         for cx in x0..=x1 {
             let ci = row + cx;
             let ca = g.start[ci] as usize - a;
@@ -1675,24 +1730,8 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
             if ca == cb {
                 continue;
             }
-            let use_block = blocks && {
-                // the FARTHEST corner of the cell: every player inside the
-                // cell is then within the tier bound — the nearest-corner
-                // version over-shared the boundary cells (284 records
-                // beyond 155u, 0.6% over-share)
-                let (cl, cr) = (cx as f32 * CELL, (cx + 1) as f32 * CELL);
-                let (ct, cbo) = (gy as f32 * CELL, (gy + 1) as f32 * CELL);
-                let fx = if vx < cl { cr - vx } else if vx > cr { vx - cl } else { (vx - cl).max(cr - vx) };
-                let fy = if vy < ct { cbo - vy } else if vy > cbo { vy - ct } else { (vy - ct).max(cbo - vy) };
-                let far2 = fx * fx + fy * fy;
-                (far2 <= NEAR * NEAR
-                    || (far2 <= AOI * AOI && tick.wrapping_add(ci as u32) % FAR_EVERY == 0))
-                    && cb - ca >= 3
-            };
+            let use_block = range.is_some_and(|(ra, rbe)| cx >= ra && cx <= rbe);
             if use_block {
-                if let Some(fr) = c.shared.get(&ci) {
-                    view.shared.extend(fr.iter().cloned());
-                }
                 for k in ca..cb {
                     // block cells are entirely inside NEAR or AOI: the d2
                     // checks below can't fire, kept as a safety net
@@ -1756,6 +1795,33 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
                 if f & FL_CHAT != 0 && d2 <= AOI * AOI {
                     tl.chat_from.push(q as u32);
                 }
+            }
+        }
+        // the row's block entries: one contiguous byte span per Arc run
+        // covering the range's frames — the sendmmsg iovec points INTO the
+        // Arc, so the payload is never copied
+        if let Some((ra, rbe)) = range {
+            let rb = &c.shared[gy];
+            let cells = &rb.cells;
+            let mut i = 0;
+            while i < cells.len() {
+                if (cells[i].0 as usize) > rbe {
+                    break;
+                }
+                let ai = cells[i].3;
+                let mut j = i;
+                let mut end_b = cells[i].2;
+                while j + 1 < cells.len() && cells[j + 1].3 == ai && (cells[j + 1].0 as usize) <= rbe {
+                    j += 1;
+                    end_b = cells[j].2;
+                }
+                // the run's start: the first in-range frame (a run may
+                // begin before the range's left edge)
+                let start_b = cells[i..=j].iter().find(|e| (e.0 as usize) >= ra).map(|e| e.1);
+                if let Some(sb) = start_b {
+                    view.shared.push((rb.arcs[ai as usize].clone(), sb, end_b));
+                }
+                i = j + 1;
             }
         }
     }
