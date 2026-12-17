@@ -459,8 +459,19 @@ function sys(html) {
 function pushFeed(el) {
   const feed = $('#feed');
   const atBottom = feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 30;
-  feed.appendChild(el);
-  while (feed.children.length > 200) feed.firstChild.remove();
+  const last = feed.lastElementChild;
+  if (last && last.dataset.text === el.textContent) {
+    // the same message again: badge the existing line instead of stacking it
+    const n = (parseInt(last.dataset.n || '1', 10) + 1);
+    last.dataset.n = String(n);
+    let b = last.querySelector('.rep');
+    if (!b) { b = document.createElement('span'); b.className = 'rep'; last.appendChild(b); }
+    b.textContent = ' ×' + n;
+  } else {
+    el.dataset.text = el.textContent;
+    feed.appendChild(el);
+    while (feed.children.length > 200) feed.firstChild.remove();
+  }
   if (atBottom) feed.scrollTop = feed.scrollHeight;
 }
 
@@ -1073,6 +1084,32 @@ function drawWater(t, y0, y1) {
       const px = sx(wx), py = sy(wy), w = (3 + h * 4) * zoom;
       ctx.beginPath(); ctx.moveTo(px - w, py); ctx.quadraticCurveTo(px - w / 2, py - 1.1 * zoom, px, py); ctx.quadraticCurveTo(px + w / 2, py + 1.1 * zoom, px + w, py); ctx.stroke();
       if (h > 0.82 && a > 0.8) { ctx.fillStyle = `rgba(255,255,255,${(a - 0.8) * 3})`; ctx.fillRect(px + w * 0.4, py - 2, 2, 2); }
+    }
+  }
+  // fish shadows: dark shapes wandering under the surface — the water has
+  // to read as inhabited while you wait for the first bite
+  const fcell = 90 * Math.max(1, 2.2 / zoom);
+  const fx0 = Math.floor((cam.x - CW / 2 / zoom) / fcell), fx1 = Math.ceil((cam.x + CW / 2 / zoom) / fcell);
+  const fy0 = Math.floor(y0 / fcell), fy1 = Math.ceil(y1 / fcell);
+  for (let iy = fy0; iy <= fy1; iy++) {
+    for (let ix = fx0; ix <= fx1; ix++) {
+      const h = hash(ix, iy, 7);
+      if (h < 0.38) continue;
+      const ph = hash(ix, iy, 8) * 6.283;
+      const wx = (ix + hash(ix, iy, 9)) * fcell + Math.sin(t / 5200 + ph) * 22;
+      const wy = (iy + hash(ix, iy, 10)) * fcell + Math.cos(t / 6800 + ph * 1.7) * 14;
+      if (wx < T.coastX(wy) + 26) continue;
+      const len = (7 + h * 11) * zoom;
+      const wid = len * 0.34;
+      const ang = Math.sin(t / 9000 + ph * 2) * 0.6 + (h > 0.7 ? 0 : Math.PI);
+      const a = Math.max(0.04, 0.08 + Math.sin(t / 3000 + ph * 3) * 0.03);
+      ctx.save(); ctx.translate(sx(wx), sy(wy)); ctx.rotate(ang);
+      ctx.fillStyle = `rgba(8,42,64,${a})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, len / 2, wid / 2, 0, 0, TAU);
+      ctx.ellipse(len / 2, 0, len / 6, wid / 3.2, 0, 0, TAU);
+      ctx.fill();
+      ctx.restore();
     }
   }
 }
@@ -1727,7 +1764,10 @@ function drawAim(t) {
   if (!water) return;
   const a = aimAt(mouse[0], mouse[1]);
   const x = sx(me.rx), y = sy(me.ry);
-  ctx.strokeStyle = 'rgba(255,255,255,.22)'; ctx.lineWidth = 1.2; ctx.setLineDash([4, 6]);
+  // the ring says the verdict before the toast: white when the click would
+  // cast, salmon when it wouldn't — the "Too far" surprise becomes a read
+  ctx.strokeStyle = a.ok ? 'rgba(255,255,255,.3)' : 'rgba(255,138,104,.55)';
+  ctx.lineWidth = a.ok ? 1.2 : 1.6; ctx.setLineDash([4, 6]);
   ctx.beginPath(); ctx.arc(x, y, G.world.cast_range * zoom, 0, TAU); ctx.stroke();
   const col = a.ok ? '#A6F7D3' : '#FF9A7E';
   ctx.strokeStyle = col; ctx.globalAlpha = 0.8;

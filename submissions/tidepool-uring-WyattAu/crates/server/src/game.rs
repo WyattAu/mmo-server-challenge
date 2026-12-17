@@ -88,6 +88,11 @@ struct Player {
     chat_ready: u32,
     /// tick of the last accepted USE (core action)
     last_use: Option<u32>,
+    /// the first cast of a session gets a short, capped bite delay — the
+    /// new player's opening minutes read "the water is alive", not "the
+    /// water is broken". Uniform for everyone; the progression math after
+    /// the first bite is untouched.
+    first_bite_done: bool,
 }
 
 #[derive(Default)]
@@ -445,6 +450,7 @@ impl World {
             cast: None,
             chat_ready: 0,
             last_use: None,
+            first_bite_done: false,
         });
         self.conn_slot.insert(conn, slot);
         self.online += 1;
@@ -852,7 +858,15 @@ impl World {
         let difficulty = rules::fight_difficulty(sp, wh as f64 / 100.0);
         let cell = stock_cell(x, y);
         let structure = rules::on_structure(x as f64, y as f64);
-        let delay = rules::bite_delay_s(self.rng.f64(), bite_eff, self.stock[cell] as f64, frenzy, structure);
+        let mut delay = rules::bite_delay_s(self.rng.f64(), bite_eff, self.stock[cell] as f64, frenzy, structure);
+        let pm = self.players[slot].as_mut().unwrap();
+        let first = !pm.first_bite_done;
+        if first {
+            // the opening bite lands fast (4.5s cap) so the first minutes
+            // hook the player; every later cast uses the full economy math
+            delay = delay.min(4.5);
+            pm.first_bite_done = true;
+        }
         let bite_tick = tick + (delay * TICK_HZ as f64).ceil() as u32;
         let n_nib = self.rng.below(3) as u8;
         let mut nib = [NONE; 2];
