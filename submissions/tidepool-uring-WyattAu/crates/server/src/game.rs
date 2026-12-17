@@ -183,6 +183,9 @@ pub struct World {
     shared: Vec<RowBlocks>,
     /// the STORMFALL_SHARED gate, read once
     shared_cells: bool,
+    /// the fanout's internal split: prep+par_iter vs the flush barrier
+    fan_prep_us: u64,
+    fan_flush_us: u64,
     /// the STORMFALL_ABLATION=scan gate, read once
     ablation_scan: bool,
     dead: Vec<bool>,
@@ -321,6 +324,8 @@ impl World {
             // ~10-30). STORMFALL_SHARED=1 opts in to the current form.
             shared_cells: std::env::var("STORMFALL_SHARED").as_deref() == Ok("1"),
             ablation_scan: std::env::var("STORMFALL_ABLATION").as_deref() == Ok("scan"),
+            fan_prep_us: 0,
+            fan_flush_us: 0,
             hp: Vec::new(),
             dead: Vec::new(),
             revive_at: Vec::new(),
@@ -1538,6 +1543,7 @@ impl World {
     }
 
     fn fanout(&mut self, stats: &NetStats) -> (u64, u64, u64) {
+        let f0 = Instant::now();
         // the tick's broadcast bytes, shared by every connection without copying
         let bcast = Arc::new(std::mem::take(&mut self.bcast));
         let bchunks = if self.udp { crate::udp::chunk_broadcast(&bcast) } else { Vec::new() };
@@ -1623,9 +1629,14 @@ impl World {
                 (n, build_us, 0)
             })
             .reduce(|| (0u64, 0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+        let f1 = Instant::now();
         if self.udp {
             crate::udp::flush_workers(stats);
         }
+        // the fixed-vs-scaling fan cost: prep + the par_iter (f0..f1) vs
+        // the flush barrier (f1..f2) — printed per window
+        self.fan_flush_us = f1.elapsed().as_micros() as u64;
+        self.fan_prep_us = (f1 - f0).as_micros() as u64;
         packed
     }
 
@@ -2024,7 +2035,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
             let n = prof.ticks.max(1) as u32;
             let secs = last_report.elapsed().as_secs_f64();
             eprintln!(
-                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | tick p50/p99/p999 {}us/{}us/{}us | phases p50/p99 sim {}us/{}us grid {}us/{}us fan {}us/{}us | live {}B allocs {} | conns +{} -{} slow-kicks {} udp-tx-drops {}",
+                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | tick p50/p99/p999 {}us/{}us/{}us | phases p50/p99 sim {}us/{}us grid {}us/{}us fan {}us/{}us | fan prep {}us flush {}us | live {}B allocs {} | conns +{} -{} slow-kicks {} udp-tx-drops {}",
                 w.tick,
                 w.online,
                 (prof.sim / n).as_secs_f64() * 1e3,
@@ -2045,6 +2056,8 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
                 w.grid_tracker.p99().unwrap_or(0.0),
                 w.fan_tracker.p50().unwrap_or(0.0),
                 w.fan_tracker.p99().unwrap_or(0.0),
+                w.fan_prep_us,
+                w.fan_flush_us,
                 crate::allocator::snapshot().live_bytes,
                 crate::allocator::snapshot().total_allocs,
                 stats.accepted.load(Ordering::Relaxed),
