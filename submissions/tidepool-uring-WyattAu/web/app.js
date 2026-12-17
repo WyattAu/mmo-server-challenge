@@ -56,6 +56,7 @@ let density = new Uint8Array(1024);
 let online = 0;
 let fishing = null;
 let fight = null;
+let connectTries = 0;
 let moveSeq = 0, dir = [0, 0];
 let useSeq = 0, layerSeq = 0;
 const keys = new Set();
@@ -200,13 +201,52 @@ $('#join-form').addEventListener('submit', (e) => {
   connect($('#join-name').value.trim() || 'Angler');
 });
 
+// ------------------------------------------------------------ sound
+// synthesized — no asset pipeline; the context is created on the first
+// gesture (the Start fishing click counts) and M mutes
+let AC = null, master = null, muted = false;
+function ac() {
+  if (!AC) {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = 0.22; master.connect(AC.destination);
+  }
+  if (AC.state === 'suspended') AC.resume();
+  return AC;
+}
+function blip(freq, dur, type = 'sine', vol = 1, slide = 0, delay = 0) {
+  if (muted) return;
+  try {
+    const a = ac(), t0 = a.currentTime + delay;
+    const o = a.createOscillator(), g = a.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, t0);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, freq + slide), t0 + dur);
+    g.gain.setValueAtTime(vol * 0.5, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    o.connect(g); g.connect(master); o.start(t0); o.stop(t0 + dur + 0.02);
+  } catch (e) { /* the audio is garnish, never load-bearing */ }
+}
+function toggleMute() { muted = !muted; toast(muted ? 'Sound off' : 'Sound on'); }
+
 function connect(name) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const wasIn = !!me.id;
   ws = new WebSocket(`${proto}://${location.host}/ws`);
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => send(new W(C.HELLO).str(name));
+  ws.onopen = () => {
+    if (wasIn) { ents.clear(); sys('Reconnected.'); }
+    connectTries = 0;
+    send(new W(C.HELLO).str(name));
+  };
   ws.onmessage = (ev) => onBytes(new Uint8Array(ev.data));
+  // the auto-reconnect: the live round runs for hours on someone else's
+  // laptop — a dropped WS should self-heal before it shows a wall
   ws.onclose = () => {
+    const dead = ws;
+    if (connectTries < 4) {
+      connectTries++;
+      setTimeout(() => { if (ws === dead && dead.readyState === WebSocket.CLOSED) connect(name); }, 700 * connectTries);
+      return;
+    }
     showModal(`<div class="m-gone"><h2>Lost the connection</h2><p>The server closed the line. Reload to jump back in.</p><button class="btn big" data-reload>Reload</button></div>`);
   };
   $('#join').classList.add('hidden');
@@ -346,6 +386,7 @@ function onFish(r) {
   } else if (t === F.BITE) {
     const w = r.u16();
     if (fishing) { fishing.phase = 'biting'; fishing.splash = now; fishing.until = now + w; addFx({ kind: 'splash', x: fishing.bx, y: fishing.by, big: 1 }); }
+    blip(170, 0.18, 'triangle', 0.9, -90);
   } else if (t === F.FIGHT) {
     const seed = r.u32(), style = r.u8();
     const p = { h: r.f64(), fill: r.f64(), drain: r.f64(), sc: r.f64(), rs: r.f64(), style, max_ticks: 0 };
@@ -354,6 +395,7 @@ function onFish(r) {
     if (fishing) fishing.phase = 'fighting';
     $('#fight-title').textContent = STYLE_TITLE[style] || 'Fish on!';
     $('#fight').classList.remove('hidden');
+    blip(520, 0.1, 'square', 0.5); blip(392, 0.14, 'square', 0.5, 0, 0.11);
   } else if (t === F.CAUGHT) {
     const sp = r.u16(), wh = r.u32(), band = r.u8(), value = r.u64(), bounty = r.u64(), dexReward = r.u64(), flags = r.u8();
     const s = G.species[sp];
@@ -363,6 +405,11 @@ function onFish(r) {
     if (fishing) addFx({ kind: 'splash', x: fishing.bx, y: fishing.by, big: 1.2 });
     endFishing();
     showCatch({ s, wh, band, value, bounty, dexReward, flags });
+    // the sting scales with the rarity: the commons get two notes, the
+    // epics get the run
+    blip(440, 0.12, 'triangle', 0.6); blip(660, 0.14, 'triangle', 0.6, 0, 0.1);
+    if (band >= 2) { blip(880, 0.16, 'triangle', 0.7, 0, 0.2); }
+    if (band >= 3) { blip(1320, 0.2, 'triangle', 0.8, 0, 0.3); }
     if ($('#tab-dex').classList.contains('active')) renderDex();
   } else if (t === F.ESCAPED) {
     const reason = r.u8(), sp = r.u16(); r.u8();
@@ -379,9 +426,11 @@ function onFish(r) {
     endFishing();
   } else if (t === F.SPOOKED) {
     toast('Spooked it. Wait for the bobber to go under.');
+    blip(240, 0.22, 'sawtooth', 0.35, -110);
     endFishing();
   } else if (t === F.MISSED) {
     toast('Missed it. Hook the moment the bobber goes under.');
+    blip(240, 0.22, 'sawtooth', 0.35, -110);
     endFishing();
   }
 }
@@ -861,6 +910,7 @@ function primary(px, py) {
   const a = aimAt(p[0], p[1]);
   if (!a.ok) { toast(a.why); return; }
   send(new W(C.CAST).f32(a.x).f32(a.y));
+  blip(340, 0.16, 'sine', 0.4, -160);
   fishing = { phase: 'casting', bx: a.x, by: a.y, splash: 0, from: [me.x, me.y], at: performance.now() };
 }
 
@@ -883,6 +933,7 @@ function aimAt(px, py) {
 }
 
 const stagePos = (e) => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+addEventListener('keydown', (e) => { if (e.key === 'm' || e.key === 'M') toggleMute(); });
 canvas.addEventListener('pointermove', (e) => { mouse = stagePos(e); });
 canvas.addEventListener('pointerleave', () => { mouse = null; });
 canvas.addEventListener('pointerdown', (e) => {
@@ -909,6 +960,9 @@ function stepFight(now) {
     if (fight.pressed !== fight.lastPressed) { fight.toggles.push(fight.ticks); fight.lastPressed = fight.pressed; }
     const r = fight.sim.step(fight.pressed);
     fight.ticks++;
+    // the telemetry seam: the fight state for the load bots and the
+    // accessibility tooling (the fish's depth, the bar's span, the verdict)
+    window.tpFight = { tgt: fight.sim.tgt, bar: fight.sim.bar, h: fight.sim.h, done: r || null, ticks: fight.ticks };
     if (r) {
       fight.done = r;
       const w = new W(C.FIGHT_END).u16(fight.toggles.length);
