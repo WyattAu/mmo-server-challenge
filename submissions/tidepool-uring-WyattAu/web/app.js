@@ -515,7 +515,12 @@ function onFeed(r) {
   } else if (type === 3) html = `${who} just bought a ${esc(G.boats[extra]?.model || 'boat')}`;
   else if (type === 4) html = `${who} pulled a <span style="color:var(--legendary)">Legendary</span> upgrade from a ${esc(G.boxes[extra]?.name || 'box')}`;
   else if (type === 5) html = `${who} completed the ${esc(G.zones[extra]?.name || '')} Fishdex`;
-  else if (type === 6) { html = extra === 0 ? 'The Big Frenzy moved. Birds are diving somewhere new, so check your chart.' : `Birds diving on bait: feeding frenzy ${esc(G.zones[extra]?.name || '')}`; cls = 'sys'; }
+  else if (type === 6) {
+    if (extra === 0) html = 'The Big Frenzy moved. Birds are diving somewhere new, so check your chart.';
+    else if (extra === 1) html = `Birds diving on bait: feeding frenzy ${esc(G.zones[extra]?.name || '')}`;
+    else if (extra === 2) html = wh < 100 ? `The ${esc(fish)} docks are flooded — prices down to ${wh}%` : `The ${esc(fish)} docks pay a premium — ${wh}% and rising`;
+    cls = 'sys';
+  }
   else return;
   const d = document.createElement('div');
   d.className = 'msg ' + cls;

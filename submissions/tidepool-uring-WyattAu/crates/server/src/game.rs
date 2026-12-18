@@ -186,6 +186,10 @@ pub struct World {
     /// entry count drops from per-cell (~10-30) to per-row (~2-6).
     /// AB-gated: STORMFALL_SHARED=1.
     shared: Vec<RowBlocks>,
+    /// the dock AMM: per species, the recent-sold weight (lb). Heavy
+    /// selling floods the market and the price drops; the decay recovers
+    /// it when a species stops getting hammered.
+    market: Vec<f64>,
     /// the STORMFALL_SHARED gate, read once
     shared_cells: bool,
     /// the fanout's internal split: prep+par_iter vs the flush barrier
@@ -329,6 +333,7 @@ impl World {
             // ~10-30). STORMFALL_SHARED=1 opts in to the current form.
             shared_cells: std::env::var("STORMFALL_SHARED").as_deref() == Ok("1"),
             ablation_scan: std::env::var("STORMFALL_ABLATION").as_deref() == Ok("scan"),
+            market: vec![0.0; game().species.len()],
             fan_prep_us: 0,
             fan_flush_us: 0,
             hp: Vec::new(),
@@ -1005,7 +1010,14 @@ impl World {
         let g = game();
         let sp = &g.species[c.species as usize];
         let p = self.players[slot].as_mut().unwrap();
-        let value = rules::fish_value_cents(sp, c.wh, p.eff[STAT_MARKET]);
+        // the dock AMM: the price moves on the recent supply — the same
+        // species hammered floods the dock and the next catches pay less;
+        // the value is locked at the catch (the cooler's estimate), the
+        // reserve updates after, so the marginal catch prices the NEXT one
+        let r = self.market[sp.id as usize];
+        let mult = 1.2 - 0.8 * r / (r + 80.0);
+        let value = (rules::fish_value_cents(sp, c.wh, p.eff[STAT_MARKET]) as f64 * mult).round() as u64;
+        self.market[sp.id as usize] += c.wh as f64 / 100.0;
         let bounty = rules::bounty_cents(sp, c.wh);
         let bit = 1u32 << sp.id;
         let first = p.dex_mask & bit == 0;
@@ -1366,11 +1378,38 @@ impl World {
             }
         }
 
-        // stock regrowth, once a second
+        // stock regrowth, once a second — LOGISTIC: growth proportional to
+        // stock x (1 - stock), so a collapsed cell heals slowly (the
+        // overfishing penalty the players can SEE on the radio) while a
+        // healthy cell plateaus; the 0.02 influx is the larvae drifting in
+        // from the neighbors, so nothing is dead forever
         if tick % TICK_HZ == 0 {
             for s in self.stock.iter_mut() {
-                if *s < 1.0 {
-                    *s = (*s + rules::STOCK_REGROW_PER_S as f32).min(1.0);
+                let v = *s;
+                *s = (v + rules::STOCK_REGROW_PER_S as f32 * (2.0 * v * (1.0 - v) + 0.02)).min(1.0);
+            }
+            // the frenzy feeds: the bait at the hotspot gets eaten — the
+            // frenzy chews through the stock and the fish move on
+            let fc = stock_cell(self.big.x as f32, self.big.y as f32);
+            self.stock[fc] = (self.stock[fc] - 0.01).max(rules::STOCK_MIN as f32);
+            // the market cools: every species' recent-supply reserve decays,
+            // so prices recover when a species stops getting hammered
+            for m in self.market.iter_mut() {
+                *m *= 0.99;
+            }
+            // the market report: the most extreme mover, only when it means
+            // something — the supply curve the players can play against
+            if tick % (TICK_HZ * 120) == 0 {
+                let mut best = (0usize, 100u32);
+                for (i, r) in self.market.iter().enumerate() {
+                    let mult = 1.2 - 0.8 * r / (r + 80.0);
+                    let pct = (mult * 100.0) as u32;
+                    if pct < best.1 {
+                        best = (i, pct);
+                    }
+                }
+                if best.1 < 95 {
+                    self.feed(6, usize::MAX, best.0 as u16, best.1 as u32, 0, 2);
                 }
             }
         }
