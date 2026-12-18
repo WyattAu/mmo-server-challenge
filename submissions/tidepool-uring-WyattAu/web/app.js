@@ -227,6 +227,29 @@ function blip(freq, dur, type = 'sine', vol = 1, slide = 0, delay = 0) {
 }
 function toggleMute() { muted = !muted; toast(muted ? 'Sound off' : 'Sound on'); }
 
+// ------------------------------------------------------------ the tide
+// the compressed tidal cycle: the server modulates bite rates by the same
+// clock (the world config's tide_period_s — the moving tide bites, the
+// slack dawdles); the client shows the same phase in the swash line and
+// calls the turns on the radio. The rhythm players learn without being
+// taught it.
+function tidePhase() {
+  const T = Math.max(30, (G && G.world ? G.world.tide_period_s : 360)) * 20; // in ticks
+  return ((me.tick % T) + T) % T / T; // 0..1
+}
+function tideRise() { return Math.sin(tidePhase() * Math.PI * 2); } // -1 low .. +1 high
+function tideRunning() { return Math.abs(Math.cos(tidePhase() * Math.PI * 2)); } // 0 slack, 1 running
+let lastTideQ = -1;
+function tideTick() {
+  if (!me.id || !G) return;
+  const q = Math.floor(tidePhase() * 4); // 0 flooding, 1 high, 2 ebbing, 3 low
+  if (q === lastTideQ) return;
+  const said = lastTideQ !== -1;
+  lastTideQ = q;
+  if (!said) return;
+  sys(q === 0 ? 'The tide has turned and is flooding in — the bite is on.' : q === 1 ? 'High tide. Slack water for a while; the fish rest.' : q === 2 ? 'The tide is ebbing — the fish move with it.' : 'Low tide. Slack water. Good time for the fish house.');
+}
+
 function connect(name) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const wasIn = !!me.id;
@@ -1351,7 +1374,7 @@ function drawLand(t, y0, y1) {
   ctx.fillStyle = '#A8C27A'; coastPath((y) => -118 - 10 * Math.sin(y / 53), y0, y1, step, left); ctx.fill();
   ctx.fillStyle = '#8DB062'; coastPath((y) => -160 - 18 * Math.sin(y / 71), y0, y1, step, left); ctx.fill();
   // swash: foam sheets sliding up the beach
-  const sw = (y) => 2 + 3.5 * Math.sin(t / 1100 + y / 45) + 1.5 * Math.sin(t / 700 + y / 19);
+  const sw = (y) => 2 + 3.5 * Math.sin(t / 1100 + y / 45) + 1.5 * Math.sin(t / 700 + y / 19) + tideRise() * 9;
   ctx.fillStyle = 'rgba(255,255,255,.5)';
   ctx.beginPath();
   for (let y = y0 - step; y <= y1 + step; y += step) { const x = sx(T.edgeX(y) - sw(y)), yy = sy(y); y === y0 - step ? ctx.moveTo(x, yy) : ctx.lineTo(x, yy); }
@@ -2049,6 +2072,7 @@ function frame(t) {
   drawAim(t);
   drawMinimap(t);
   if (me.id) {
+    tideTick();
     updateHint(t);
     checkBanners();
     renderZones();

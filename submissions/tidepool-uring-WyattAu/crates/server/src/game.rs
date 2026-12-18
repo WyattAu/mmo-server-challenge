@@ -858,7 +858,8 @@ impl World {
         let difficulty = rules::fight_difficulty(sp, wh as f64 / 100.0);
         let cell = stock_cell(x, y);
         let structure = rules::on_structure(x as f64, y as f64);
-        let mut delay = rules::bite_delay_s(self.rng.f64(), bite_eff, self.stock[cell] as f64, frenzy, structure);
+        let mut delay = rules::bite_delay_s(self.rng.f64(), bite_eff, self.stock[cell] as f64, frenzy, structure)
+            * rules::tide_bite_factor(tick, game().world.tide_period_s, TICK_HZ);
         let pm = self.players[slot].as_mut().unwrap();
         let first = !pm.first_bite_done;
         if first {

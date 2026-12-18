@@ -58,6 +58,14 @@ pub const BITE_TIMEOUT_EXTRA_MS: u32 = 400;
 pub const FIGHT_TIMEOUT_S: u32 = 180;
 
 /// Bite delay in seconds given uniform u.
+/// The tide's bite-rate factor. `tick` + the period give the tide's phase:
+/// the fast-moving water bites best (0.75x delay), the slack dawdles
+/// (1.25x). Felt, not punishing — the folklore is the mechanic.
+pub fn tide_bite_factor(tick: u32, period_s: f64, tick_hz: u32) -> f64 {
+    let phase = (tick as f64 / (period_s * tick_hz as f64)) * std::f64::consts::TAU;
+    1.25 - 0.5 * phase.cos().abs()
+}
+
 pub fn bite_delay_s(u: f64, bite_eff: f64, stock: f64, frenzy: bool, structure: bool) -> f64 {
     let mut d = (3.0 + u * 12.0) * (1.0 - bite_eff) * (1.0 + (1.0 - stock) * 1.5);
     if frenzy {

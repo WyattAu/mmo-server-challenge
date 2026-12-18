@@ -1,6 +1,10 @@
 //! `data/game_data.json`, compiled into every binary.
 
 use serde::Deserialize;
+
+fn dflt_tide_period_s() -> f64 {
+    360.0
+}
 use std::sync::OnceLock;
 
 pub const GAME_DATA_JSON: &str = include_str!("../../../data/game_data.json");
@@ -24,6 +28,11 @@ pub struct World {
     pub pier_half_width: f64,
     pub shore_width: f64,
     pub offshore_x: f64,
+    /// the compressed tidal cycle in seconds — the shared bite-rate clock:
+    /// the server modulates bite delays by it, the client shows the same
+    /// phase. The moving tide bites; the slack dawdles.
+    #[serde(default = "dflt_tide_period_s")]
+    pub tide_period_s: f64,
     pub stock_cell: f64,
     pub big_frenzy_every_ticks: u32,
     pub big_frenzy_radius: f64,
