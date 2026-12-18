@@ -489,3 +489,6 @@ html, body { overscroll-behavior: none; }
 
 /* the repeat badge on collapsed feed lines */
 .msg .rep { color: #6FA8C7; font-weight: 700; }
+
+/* the price tape in the fishdex */
+.dex .tape { display: block; margin-top: 3px; opacity: .9; }

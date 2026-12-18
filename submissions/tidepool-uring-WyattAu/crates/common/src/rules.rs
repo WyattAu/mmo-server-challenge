@@ -58,6 +58,17 @@ pub const BITE_TIMEOUT_EXTRA_MS: u32 = 400;
 pub const FIGHT_TIMEOUT_S: u32 = 180;
 
 /// Bite delay in seconds given uniform u.
+/// The day's phase, 0..1: the sin of 2pi x phase is positive by day,
+/// negative by night — dawn and dusk at the zero crossings.
+pub fn day_phase(tick: u32, period_s: f64, tick_hz: u32) -> f64 {
+    (tick as f64 / (period_s * tick_hz as f64)) % 1.0
+}
+
+/// 0 by day, rising smoothly to 1 through dusk, back to 0 at dawn.
+pub fn nightness(phase: f64) -> f64 {
+    (-((phase * std::f64::consts::TAU).sin())).max(0.0)
+}
+
 /// The tide's bite-rate factor. `tick` + the period give the tide's phase:
 /// the fast-moving water bites best (0.75x delay), the slack dawdles
 /// (1.25x). Felt, not punishing — the folklore is the mechanic.

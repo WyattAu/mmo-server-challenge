@@ -5,6 +5,10 @@ use serde::Deserialize;
 fn dflt_tide_period_s() -> f64 {
     360.0
 }
+
+fn dflt_day_period_s() -> f64 {
+    720.0
+}
 use std::sync::OnceLock;
 
 pub const GAME_DATA_JSON: &str = include_str!("../../../data/game_data.json");
@@ -33,6 +37,10 @@ pub struct World {
     /// phase. The moving tide bites; the slack dawdles.
     #[serde(default = "dflt_tide_period_s")]
     pub tide_period_s: f64,
+    /// the compressed day in seconds — the second clock: the night boosts
+    /// the rarer species (the mystery shift) and the client tints the Gulf
+    #[serde(default = "dflt_day_period_s")]
+    pub day_period_s: f64,
     pub stock_cell: f64,
     pub big_frenzy_every_ticks: u32,
     pub big_frenzy_radius: f64,

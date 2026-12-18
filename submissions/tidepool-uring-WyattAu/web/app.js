@@ -68,6 +68,7 @@ const serverBest = new Map();  // species -> { wh, name } heard on the radio
 const bigCatches = [];         // notable catches heard on the radio
 const fx = [];
 let boxPrice = null, picking = false, catchArmedAt = 0;
+const priceHist = new Map(); // species -> the recent $/lb (the dock AMM, remembered)
 
 const $ = (s) => document.querySelector(s);
 const canvas = $('#scene');
@@ -238,6 +239,22 @@ function tidePhase() {
   return ((me.tick % T) + T) % T / T; // 0..1
 }
 function tideRise() { return Math.sin(tidePhase() * Math.PI * 2); } // -1 low .. +1 high
+function dayPhase() {
+  const T = Math.max(60, (G && G.world ? G.world.day_period_s : 720)) * 20;
+  return ((me.tick % T) + T) % T / T;
+}
+function nightness() {
+  return Math.max(0, -Math.sin(dayPhase() * Math.PI * 2));
+}
+let lastDaySign = 0;
+function dayTick() {
+  if (!me.id || !G) return;
+  const s = Math.sign(Math.sin(dayPhase() * Math.PI * 2)) || 1;
+  if (s !== lastDaySign) {
+    if (lastDaySign !== 0) sys(s > 0 ? 'Dawn over the Gulf — the water wakes up.' : 'Dusk. The Gulf goes quiet — but the rare ones come out.');
+    lastDaySign = s;
+  }
+}
 function tideRunning() { return Math.abs(Math.cos(tidePhase() * Math.PI * 2)); } // 0 slack, 1 running
 let lastTideQ = -1;
 function tideTick() {
@@ -424,6 +441,14 @@ function onFish(r) {
     const s = G.species[sp];
     const p = pb.get(sp) || { wh: 0, n: 0 };
     p.n++; if (wh > p.wh) p.wh = wh; pb.set(sp, p);
+    // the personal price tape: your last prices for this species — the
+    // dock AMM's supply curve, remembered
+    if (value > 0 && wh > 0) {
+      const h = priceHist.get(sp) || [];
+      h.push(value * 100 / wh); // cents per lb
+      if (h.length > 14) h.shift();
+      priceHist.set(sp, h);
+    }
     if (!(flags & 4)) coolerValue += value;
     if (fishing) addFx({ kind: 'splash', x: fishing.bx, y: fishing.by, big: 1.2 });
     endFishing();
@@ -519,6 +544,7 @@ function onFeed(r) {
     if (extra === 0) html = 'The Big Frenzy moved. Birds are diving somewhere new, so check your chart.';
     else if (extra === 1) html = `Birds diving on bait: feeding frenzy ${esc(G.zones[extra]?.name || '')}`;
     else if (extra === 2) html = wh < 100 ? `The ${esc(fish)} docks are flooded — prices down to ${wh}%` : `The ${esc(fish)} docks pay a premium — ${wh}% and rising`;
+    else if (extra === 3) html = `${wh} anglers are working the ${esc(G.zones[species]?.name || 'same water')} — the water is getting thin.`;
     cls = 'sys';
   }
   else return;
@@ -705,9 +731,21 @@ function renderDex() {
       <div class="dex-art">${fishSvg(s.name, { width: 84, silhouette: !caught })}</div>
       <div class="dex-info"><b><i class="dot"></i>${esc(s.name)}</b><small>${s.typical_lo}–${s.typical_hi} lb · record ${s.record_lb} lb · ${s.price == null ? 'release only' : '$' + s.price.toFixed(2) + '/lb'}</small></div>
       <div class="dex-best">${caught ? (mine ? `<b>${fmtLb(mine.wh)} lb</b><small>${mine.n} caught this trip</small>` : '<small>caught before</small>') : '<small>not caught</small>'}
-      ${sb ? `<small>server best ${fmtLb(sb.wh)} lb (${esc(sb.name)})</small>` : ''}</div></div>`;
+      ${sb ? `<small>server best ${fmtLb(sb.wh)} lb (${esc(sb.name)})</small>` : ''}${spark(sp, caught)}</div></div>`;
   }
   $('#tab-dex').innerHTML = html;
+}
+
+// the personal price tape: the last catches' cents-per-lb as a sparkline —
+// the dock AMM's supply curve, remembered by the player who caused it
+function spark(sp, caught) {
+  const h = priceHist.get(sp);
+  if (!caught || !h || h.length < 3) return '';
+  const w = 64, ht = 16;
+  const min = Math.min(...h), max = Math.max(...h), span = Math.max(1, max - min);
+  const pts = h.map((v, i) => `${(i / (h.length - 1) * w).toFixed(1)},${(ht - 2 - (v - min) / span * (ht - 4)).toFixed(1)}`).join(' ');
+  const up = h[h.length - 1] >= h[0];
+  return `<svg class="tape" width="${w}" height="${ht}" viewBox="0 0 ${w} ${ht}"><polyline points="${pts}" fill="none" stroke="${up ? '#8FE3B4' : '#FF9A7E'}" stroke-width="1.4"/></svg>`;
 }
 
 function renderAnglers() {
@@ -2074,10 +2112,18 @@ function frame(t) {
   const taken = [[CW / 2 - 200, 0, CW / 2 + 200, 40]]; // keep clear of the hint pill
   const byNear = list.slice().sort((a, b) => (b === me) - (a === me) || Math.hypot(a.rx - me.rx, a.ry - me.ry) - Math.hypot(b.rx - me.rx, b.ry - me.ry));
   for (const e of byNear) drawLabels(e, e === me, t, taken);
+  // the day/night tint: the Gulf darkens through dusk, the night shifts
+  // the species mix — the second clock, visible
+  const nl = me.id && G ? nightness() : 0;
+  if (nl > 0.02) {
+    ctx.fillStyle = `rgba(8,16,44,${nl * 0.34})`;
+    ctx.fillRect(0, 0, CW, CH);
+  }
   drawAim(t);
   drawMinimap(t);
   if (me.id) {
     tideTick();
+    dayTick();
     updateHint(t);
     checkBanners();
     renderZones();

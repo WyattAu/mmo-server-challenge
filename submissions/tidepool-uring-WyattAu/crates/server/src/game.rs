@@ -848,10 +848,13 @@ impl World {
         let luck = p.eff[STAT_LUCK];
         let bite_eff = p.eff[STAT_BITE];
 
-        // species: Efraimidis-Spirakis weighted pick
+        // species: Efraimidis-Spirakis weighted pick. The night is a free
+        // luck bonus on the rarer ranks — the mystery shift: after dusk the
+        // Gulf trades quantity for quality
+        let nightness = rules::nightness(rules::day_phase(tick, g.world.day_period_s, TICK_HZ));
         let mut best = (f64::INFINITY, 0u16);
         for s in g.species_in_zone(zone) {
-            let w = rules::species_weight(s, luck, frenzy);
+            let w = rules::species_weight(s, luck, frenzy) * (1.0 + 0.5 * nightness * s.rarity as f64);
             let k = -(1.0 - self.rng.f64()).ln() / w;
             if k < best.0 {
                 best = (k, s.id);
@@ -1410,6 +1413,22 @@ impl World {
                 }
                 if best.1 < 95 {
                     self.feed(6, usize::MAX, best.0 as u16, best.1 as u32, 0, 2);
+                }
+                // the herding signal: where the crowd is working — the same
+                // water everyone shares is the water that gets thin first
+                let mut zc = [0u32; 8];
+                for (i, pl) in self.players.iter().enumerate() {
+                    if pl.is_none() || !self.alive[i] {
+                        continue;
+                    }
+                    let z = terrain::zone_at(self.xs[i] as f64, self.ys[i] as f64) as usize;
+                    if z < zc.len() {
+                        zc[z] += 1;
+                    }
+                }
+                let (cz, cn) = zc.iter().enumerate().fold((0usize, 0u32), |a, (i, &c)| if c > a.1 { (i, c) } else { a });
+                if cn >= 12 {
+                    self.feed(6, usize::MAX, cz as u16, cn, 0, 3);
                 }
             }
         }
