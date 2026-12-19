@@ -1986,6 +1986,19 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
             let use_block = range.is_some_and(|(ra, rbe)| cx >= ra && cx <= rbe);
             if use_block {
                 for k in ca..cb {
+                    #[cfg(target_arch = "x86_64")]
+                    if k + 32 < cb {
+                        // SAFETY: k+32 < cb <= the arrays' lengths; the prefetch
+                        // touches no memory, only hints the cache
+                        unsafe {
+                            use std::arch::x86_64::_mm_prefetch;
+                            _mm_prefetch(items.as_ptr().add(k + 32) as *const i8, 0);
+                            _mm_prefetch(px.as_ptr().add(k + 32) as *const i8, 0);
+                            _mm_prefetch(py.as_ptr().add(k + 32) as *const i8, 0);
+                            _mm_prefetch(gid.as_ptr().add(k + 32) as *const i8, 0);
+                            _mm_prefetch(fl.as_ptr().add(k + 32) as *const i8, 0);
+                        }
+                    }
                     // block cells are entirely inside NEAR or AOI: the d2
                     // checks below can't fire, kept as a safety net
                     let dx = px[k] - vx;
@@ -2020,6 +2033,19 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
                 continue;
             }
             for k in ca..cb {
+                #[cfg(target_arch = "x86_64")]
+                if k + 32 < cb {
+                    // SAFETY: k+32 < cb <= the arrays' lengths; the prefetch
+                    // touches no memory, only hints the cache
+                    unsafe {
+                        use std::arch::x86_64::_mm_prefetch;
+                        _mm_prefetch(items.as_ptr().add(k + 32) as *const i8, 0);
+                        _mm_prefetch(px.as_ptr().add(k + 32) as *const i8, 0);
+                        _mm_prefetch(py.as_ptr().add(k + 32) as *const i8, 0);
+                        _mm_prefetch(gid.as_ptr().add(k + 32) as *const i8, 0);
+                        _mm_prefetch(fl.as_ptr().add(k + 32) as *const i8, 0);
+                    }
+                }
                 // everything here is read in order from the grid, except one
                 // stamp per player in range
                 let dx = px[k] - vx;

@@ -93,8 +93,37 @@ pub fn start(bind: &str, ports: std::ops::Range<u16>, senders: usize, stats: Arc
             txs.push(tx);
             let st = stats.clone();
             std::thread::Builder::new().name(format!("udp-send-{i}")).spawn(move || {
-                for mut q in rx {
-                    let sock = q[0].sock;
+                let mut stash: Vec<(usize, Vec<Out>)> = Vec::new();
+                let mut pending: Option<(usize, Vec<Out>)> = stash.pop();
+                loop {
+                    let (sock, mut q) = match pending.take().or_else(|| stash.pop()) {
+                        Some(p) => p,
+                        None => match rx.recv() {
+                            Ok(q) => (q[0].sock, q),
+                            Err(_) => break,
+                        },
+                    };
+                    // coalesce: the same-socket batches pending on the channel
+                    // merge into one sendmmsg — up to 128 entries per call, no
+                    // added latency (try_recv only, never blocks)
+                    while q.len() < 128 {
+                        match rx.try_recv() {
+                            Ok(mut v) => {
+                                if v[0].sock == sock {
+                                    let add = v.len().min(128 - q.len());
+                                    q.extend(v.drain(..add));
+                                    if !v.is_empty() {
+                                        stash.push((v[0].sock, v));
+                                        break;
+                                    }
+                                } else {
+                                    stash.push((v[0].sock, v));
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     let (dropped, bytes) = send_batch(&sockets()[sock], &q);
                     st.bytes_out.fetch_add(bytes as u64, Ordering::Relaxed);
                     if dropped > 0 {
