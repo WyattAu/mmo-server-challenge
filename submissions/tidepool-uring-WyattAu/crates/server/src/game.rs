@@ -209,6 +209,9 @@ pub struct World {
     /// selling floods the market and the price drops; the decay recovers
     /// it when a species stops getting hammered.
     market: Vec<f64>,
+    /// the demand spikes: two species per tide carry a premium floor —
+    /// the docks' standing orders, rotating with the tide
+    demand: [u16; 2],
     /// the slots that joined THIS tick — the survey/nearby split's fresh
     /// spawn feed: the off-survey ticks catch new players through it
     /// instead of a full AOI scan
@@ -360,6 +363,7 @@ impl World {
             shared_cells: std::env::var("STORMFALL_SHARED").as_deref() == Ok("1"),
             ablation_scan: std::env::var("STORMFALL_ABLATION").as_deref() == Ok("scan"),
             market: vec![0.0; game().species.len()],
+            demand: [0; 2],
             joins: Vec::new(),
             fan_prep_us: 0,
             fan_flush_us: 0,
@@ -1052,7 +1056,12 @@ impl World {
         // the value is locked at the catch (the cooler's estimate), the
         // reserve updates after, so the marginal catch prices the NEXT one
         let r = self.market[sp.id as usize];
-        let mult = 1.2 - 0.8 * r / (r + 80.0);
+        let mut mult = 1.2 - 0.8 * r / (r + 80.0);
+        // the demand spike: the docks' standing order floors the price —
+        // the hedging player chases the premium, the crowd chases the crowd
+        if sp.id == self.demand[0] || sp.id == self.demand[1] {
+            mult = mult.max(1.3);
+        }
         let value = (rules::fish_value_cents(sp, c.wh, p.eff[STAT_MARKET]) as f64 * mult).round() as u64;
         self.market[sp.id as usize] += c.wh as f64 / 100.0;
         let bounty = rules::bounty_cents(sp, c.wh);
@@ -1415,6 +1424,20 @@ impl World {
             }
         }
 
+        // the demand spikes rotate with the tide: the docks' standing
+        // orders re-roll, the radio announces, the premium applies to the
+        // next catches until the next turn
+        if tick % (TICK_HZ * 120) == 0 {
+            let ns = game().species.len() as u32;
+            let a = self.rng.below(ns);
+            let mut b = self.rng.below(ns);
+            if b == a {
+                b = (b + 1) % ns;
+            }
+            self.demand = [a as u16, b as u16];
+            self.feed(6, usize::MAX, a as u16, 130, 0, 4);
+            self.feed(6, usize::MAX, b as u16, 130, 0, 4);
+        }
         // stock regrowth, once a second — LOGISTIC: growth proportional to
         // stock x (1 - stock), so a collapsed cell heals slowly (the
         // overfishing penalty the players can SEE on the radio) while a

@@ -545,6 +545,7 @@ function onFeed(r) {
     else if (extra === 1) html = `Birds diving on bait: feeding frenzy ${esc(G.zones[extra]?.name || '')}`;
     else if (extra === 2) html = wh < 100 ? `The ${esc(fish)} docks are flooded — prices down to ${wh}%` : `The ${esc(fish)} docks pay a premium — ${wh}% and rising`;
     else if (extra === 3) html = `${wh} anglers are working the ${esc(G.zones[species]?.name || 'same water')} — the water is getting thin.`;
+    else if (extra === 4) html = `The docks are pre-buying <b>${esc(G.species[species]?.name || 'fish')}</b> — premium prices until the tide turns.`;
     cls = 'sys';
   }
   else return;
