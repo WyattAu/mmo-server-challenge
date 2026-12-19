@@ -111,12 +111,18 @@ struct View {
 struct Grid {
     start: Vec<u32>, // GRID*GRID + 1
     items: Vec<u32>,
-    keys: Vec<u64>,
     // positions stored alongside `items`, so a cell scan reads memory in order
     px: Vec<f32>,
     py: Vec<f32>,
     gid: Vec<u32>, // player id
     fl: Vec<u8>,   // FL_* flags for this tick
+    // the counting-sort state: slot -> cell (u32::MAX for the dead), and
+    // the per-worker count/dirty/rank arrays — each worker owns a row
+    // range of the grid, so no locks and no merges
+    slot_cell: Vec<u32>,
+    wcounts: Vec<Vec<u32>>,
+    wdirty: Vec<Vec<u32>>,
+    wranks: Vec<Vec<u32>>,
 }
 
 /// LEAVE ids per frame over UDP (one frame must fit a datagram).
@@ -128,7 +134,18 @@ const FL_DUE: u8 = 4; // this player's 5 Hz far-ring turn
 
 impl Grid {
     fn new() -> Self {
-        Grid { start: vec![0; GRID * GRID + 1], items: Vec::new(), keys: Vec::new(), px: Vec::new(), py: Vec::new(), gid: Vec::new(), fl: Vec::new() }
+        Grid {
+            start: vec![0; GRID * GRID + 1],
+            items: Vec::new(),
+            px: Vec::new(),
+            py: Vec::new(),
+            gid: Vec::new(),
+            fl: Vec::new(),
+            slot_cell: Vec::new(),
+            wcounts: Vec::new(),
+            wdirty: Vec::new(),
+            wranks: Vec::new(),
+        }
     }
 }
 
@@ -1488,75 +1505,139 @@ impl World {
                 *pv = states[i];
             },
         );
-        // bucket players into cells: parallel key build + sort, then cell starts.
-        // Keys are (cell << 32 | slot), so each cell lists its slots in order.
+        // bucket players into cells: the dirty-cell counting sort. Each
+        // worker owns a row range of the grid — the serial slot pass
+        // computes slot->cell, each worker counts its range's cells (no
+        // locks, the dirty lists ascend by construction), the prefix runs
+        // over the occupied cells only, and the scatter fills the cell-
+        // ordered arrays from the workers' own ranges. O(n) with no
+        // comparisons, vs the O(n log n) key sort this replaces.
         let gr = &mut self.grid;
         let (xs, ys, alive, dead) = (&self.xs, &self.ys, &self.alive, &self.dead);
-        gr.keys.clear();
-        gr.keys.par_extend((0..n).into_par_iter().filter(|&i| alive[i]).map(|i| {
-            let (cx, cy) = cell_xy(xs[i], ys[i]);
-            (((cy * GRID + cx) as u64) << 32) | i as u64
-        }));
-        gr.keys.par_sort_unstable();
-        let keys = &gr.keys;
-        // Stormfall: the cell-block STATE datagrams — each 25-unit cell's
-        // records packed into complete STATE frames (an Arc per cell), shared
-        // by every viewer whose AOI includes the cell. The per-viewer record
-        // copies are eliminated: the fanout hands out Arc clones of the
-        // cell blocks instead of copying 13-byte records per viewer. The
-        // byte budget is unchanged (the same records, the same recipients);
-        // the CPU (the packing) is divided by the viewers-per-cell count.
-        // AB-gated: STORMFALL_SHARED=1 (read once at construction).
+        if gr.slot_cell.len() < n {
+            gr.slot_cell.resize(n, u32::MAX);
+        }
+        let workers = rayon::current_num_threads().max(1).min(GRID);
+        let rows_per = (GRID + workers - 1) / workers;
+        if gr.wcounts.len() != workers {
+            gr.wcounts.resize_with(workers, Vec::new);
+            gr.wdirty.resize_with(workers, Vec::new);
+            gr.wranks.resize_with(workers, Vec::new);
+        }
+        // Step 1: slot -> cell
+        let sc = &mut gr.slot_cell[..n];
+        sc.par_iter_mut().enumerate().for_each(|(i, sc_i)| {
+            *sc_i = if alive[i] {
+                let (cx, cy) = cell_xy(xs[i], ys[i]);
+                (cy * GRID + cx) as u32
+            } else {
+                u32::MAX
+            };
+        });
+        // Step 2: the per-worker counts + the ascending dirty lists
+        let cells = GRID * GRID;
+        {
+            let (wc, wd) = (gr.wcounts.iter_mut(), gr.wdirty.iter_mut());
+            wc.zip(wd).enumerate().for_each(|(t, (counts, dirty))| {
+                let r0 = t * rows_per * GRID;
+                let r1 = ((t + 1) * rows_per * GRID).min(cells);
+                counts.clear();
+                counts.resize(r1 - r0, 0);
+                for &c in &gr.slot_cell[..n] {
+                    let cu = c as usize;
+                    if cu >= r0 && cu < r1 {
+                        counts[cu - r0] += 1;
+                    }
+                }
+                dirty.clear();
+                for (k, &cnt) in counts.iter().enumerate() {
+                    if cnt > 0 {
+                        dirty.push((r0 + k) as u32);
+                    }
+                }
+            });
+        }
+        // Step 3: the prefix over the occupied cells only
+        let (wcounts, wdirty) = (&gr.wcounts, &gr.wdirty);
+        let nalive = wcounts.iter().map(|c| c.iter().sum::<u32>()).sum::<u32>() as usize;
+        {
+            let start = &mut gr.start[..];
+            start[0] = 0;
+            let mut cum = 0u32;
+            let mut prev = 0usize;
+            for t in 0..workers {
+                let r0 = t * rows_per * GRID;
+                for &c in &wdirty[t] {
+                    let cu = c as usize;
+                    for cc in prev..cu {
+                        start[cc + 1] = cum;
+                    }
+                    let cnt = wcounts[t][cu - r0];
+                    cum += cnt;
+                    start[cu + 1] = cum;
+                    prev = cu + 1;
+                }
+            }
+            for cc in prev..cells {
+                start[cc + 1] = cum;
+            }
+        }
+        // Step 4: the scatter — the workers fill their own ranges, so the
+        // cell-ordered arrays appear without any merge
         let shared_cells = self.shared_cells;
-        gr.items.clear();
-        gr.items.par_extend(keys.par_iter().map(|k| *k as u32));
-        // the cell-ordered records: the same order as the grid's items —
-        // the fanout copies a viewer's visible records as contiguous
-        // ranges from this array instead of scattered 13-byte memcpys
-        self.crecs.clear();
-        self.crecs
-            .par_extend(keys.par_iter().map(|k| recs[(k & 0xFFFF_FFFF) as usize]));
-        // the inverse map: slot -> the crecs position (the sequential
-        // scatter: ~ns per entry; the fanout's range copies need it)
+        let tick = self.tick;
+        gr.items.resize(nalive, 0);
+        gr.px.resize(nalive, 0.0);
+        gr.py.resize(nalive, 0.0);
+        gr.gid.resize(nalive, 0);
+        gr.fl.resize(nalive, 0);
+        self.crecs.resize(nalive, [0u8; STATE_RECORD]);
         self.cinv.clear();
         self.cinv.resize(n, 0);
-        for (i, &s) in gr.items.iter().enumerate() {
-            self.cinv[s as usize] = i as u32;
-        }
-        gr.px.clear();
-        gr.px.par_extend(gr.items.par_iter().map(|&q| xs[q as usize]));
-        gr.py.clear();
-        gr.py.par_extend(gr.items.par_iter().map(|&q| ys[q as usize]));
-        let (ids, changed, chat_idx, tick) = (&self.ids, &self.changed, &self.chat_idx, self.tick);
-        gr.gid.clear();
-        gr.gid.par_extend(gr.items.par_iter().map(|&q| ids[q as usize]));
-        gr.fl.clear();
-        gr.fl.par_extend(gr.items.par_iter().map(|&q| {
-            let q = q as usize;
-            let mut f = 0;
-            if changed[q] {
-                f |= FL_CHANGED;
-            }
-            if chat_idx[q] != NONE {
-                f |= FL_CHAT;
-            }
-            if tick.wrapping_add(ids[q]) % FAR_EVERY == 0 {
-                f |= FL_DUE;
-            }
-            f
-        }));
-        const CHUNK: usize = 4096;
-        gr.start.par_chunks_mut(CHUNK).enumerate().for_each(|(k, chunk)| {
-            let base = (k * CHUNK) as u64;
-            let mut j = keys.partition_point(|x| (x >> 32) < base);
-            for (o, s) in chunk.iter_mut().enumerate() {
-                let c = base + o as u64;
-                while j < keys.len() && (keys[j] >> 32) < c {
-                    j += 1;
+        {
+            let (items, px, py, gid, fl) = (&mut gr.items, &mut gr.px, &mut gr.py, &mut gr.gid, &mut gr.fl);
+            let (crecs, cinv) = (&mut self.crecs, &mut self.cinv);
+            let (ids, changed, chat_idx) = (&self.ids, &self.changed, &self.chat_idx);
+            let (wranks, wcounts) = (gr.wranks.iter_mut(), gr.wcounts.iter());
+            let slot_cell = &gr.slot_cell[..n];
+            wranks.zip(wcounts).enumerate().for_each(|(t, (ranks, wcnt))| {
+                let r0 = t * rows_per * GRID;
+                let r1 = ((t + 1) * rows_per * GRID).min(cells);
+                ranks.clear();
+                ranks.resize(wcnt.len(), 0);
+                for i in 0..n {
+                    let cu = slot_cell[i] as usize;
+                    if cu < r0 || cu >= r1 {
+                        continue;
+                    }
+                    let k = cu - r0;
+                    let pos = (gr.start[cu] + ranks[k]) as usize;
+                    ranks[k] += 1;
+                    items[pos] = i as u32;
+                    px[pos] = xs[i];
+                    py[pos] = ys[i];
+                    let q = i;
+                    gid[pos] = ids[q];
+                    let mut f = 0;
+                    if changed[q] {
+                        f |= FL_CHANGED;
+                    }
+                    if chat_idx[q] != NONE {
+                        f |= FL_CHAT;
+                    }
+                    if tick.wrapping_add(ids[q]) % FAR_EVERY == 0 {
+                        f |= FL_DUE;
+                    }
+                    fl[pos] = f;
+                    crecs[pos] = recs[q];
+                    cinv[q] = pos as u32;
                 }
-                *s = j as u32;
-            }
-        });
+            });
+        }
+        #[inline]
+        fn start_read(start: &[u32], c: usize) -> u32 {
+            start[c]
+        }
         // Stormfall: the row-run shared STATE payload (AB-gated:
         // STORMFALL_SHARED=1). Built AFTER gr.start is rebuilt — the
         // offsets must be this tick's, not the previous tick's (the
