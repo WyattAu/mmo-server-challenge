@@ -206,6 +206,30 @@ impl IoThread {
         let mut buf = vec![0u8; 65536];
         let mut last_sweep = Instant::now();
         let mut returns = 0u32;
+        // recvmmsg batching: the receive path's syscall count drops ~32x at
+        // volume (one call drains up to RX_BATCH datagrams). Budgeted: at
+        // most RX_ROUNDS batches per poll pass, so a flooding port cannot
+        // starve the other ports this thread serves.
+        use std::os::fd::AsRawFd;
+        const RX_BATCH: usize = 32;
+        const RX_ROUNDS: usize = 8;
+        let mut rbufs: Vec<[u8; 2048]> = vec![[0u8; 2048]; RX_BATCH];
+        let mut iovs: Vec<libc::iovec> = rbufs
+            .iter_mut()
+            .map(|b| libc::iovec { iov_base: b.as_mut_ptr() as *mut _, iov_len: b.len() })
+            .collect();
+        let mut names: Vec<libc::sockaddr_storage> = vec![unsafe { std::mem::zeroed() }; RX_BATCH];
+        let mut msgs: Vec<libc::mmsghdr> = (0..RX_BATCH)
+            .map(|i| {
+                let mut h: libc::mmsghdr = unsafe { std::mem::zeroed() };
+                h.msg_hdr.msg_iov = &mut iovs[i] as *mut _;
+                h.msg_hdr.msg_iovlen = 1;
+                h.msg_hdr.msg_name = &mut names[i] as *mut _ as *mut _;
+                h.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                h
+            })
+            .collect();
+        let fd = self.sock.as_raw_fd();
         loop {
             let _ = poll.poll(&mut events, Some(Duration::from_millis(20)));
             if self.h.take_flush() {
@@ -215,15 +239,28 @@ impl IoThread {
                     l.bytes = 0;
                 }
             }
-            loop {
-                match self.sock.recv_from(&mut buf) {
-                    Ok((n, addr)) => {
-                        self.stats.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                        self.on_datagram(&buf[..n], addr);
+            'rounds: for _round in 0..RX_ROUNDS {
+                let n = unsafe { libc::recvmmsg(fd, msgs.as_mut_ptr(), RX_BATCH as _, libc::MSG_DONTWAIT, std::ptr::null_mut()) };
+                if n <= 0 {
+                    break 'rounds; // drained, EAGAIN, or interrupted
+                }
+                for i in 0..n as usize {
+                    let len = msgs[i].msg_len as usize;
+                    if len == 0 {
+                        continue;
                     }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break, // e.g. ICMP unreachable reported on a later recv
+                    self.stats.bytes_in.fetch_add(len as u64, Ordering::Relaxed);
+                    let addr = unsafe {
+                        let sa = &names[i] as *const libc::sockaddr_storage as *const libc::sockaddr_in;
+                        std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                            std::net::Ipv4Addr::from(u32::from_be((*sa).sin_addr.s_addr)),
+                            u16::from_be((*sa).sin_port),
+                        ))
+                    };
+                    self.on_datagram(&rbufs[i][..len], addr);
+                }
+                if (n as usize) < RX_BATCH {
+                    break 'rounds; // the port drained
                 }
             }
             let now = Instant::now();
