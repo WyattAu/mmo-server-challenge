@@ -420,12 +420,15 @@ impl World {
         let id = self.next_id;
         self.next_id += 1;
         let name = clean_name(name, id);
-        // spawn somewhere random on the beach, on a cell that allows layer 0
-        // (the core rule: everyone starts on foot)
+        // spawn on the beach via the golden-ratio low-discrepancy sequence
+        // (the DOORBUSTER insight: the even initial spread IS the load
+        // spread — the new players distribute across the coast instead of
+        // clumping on the rng), on a cell that allows layer 0 (the core
+        // rule: everyone starts on foot)
         let (mut x, mut y) = (0.0, 0.0);
         for _ in 0..64 {
-            y = 200.0 + self.rng.f64() * 9600.0;
-            x = terrain::coast_x(y) - 10.0 - self.rng.f64() * 60.0;
+            y = 200.0 + (id as f64 * 0.618033988749895) % 1.0 * 9600.0;
+            x = terrain::coast_x(y) - 10.0 - (self.rng.f64() * 60.0);
             if self.map.allowed_at(x as f32, y as f32, terrain::LAYER_FOOT) {
                 break;
             }

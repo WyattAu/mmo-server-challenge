@@ -211,8 +211,8 @@ impl IoThread {
         // most RX_ROUNDS batches per poll pass, so a flooding port cannot
         // starve the other ports this thread serves.
         use std::os::fd::AsRawFd;
-        const RX_BATCH: usize = 32;
-        const RX_ROUNDS: usize = 8;
+        const RX_BATCH: usize = 512; // the DOORBUSTER sizing: one call drains a full port pass
+        const RX_ROUNDS: usize = 2;
         let mut rbufs: Vec<[u8; 2048]> = vec![[0u8; 2048]; RX_BATCH];
         let mut iovs: Vec<libc::iovec> = rbufs
             .iter_mut()
