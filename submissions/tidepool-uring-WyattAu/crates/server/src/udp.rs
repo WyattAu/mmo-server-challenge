@@ -821,6 +821,7 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
         let hdr = (s.id, st.recv_next, tick, st.next_seq);
+        eprintln!("DBG send: shared={} spans={} unrel={} rel={}", shared.len(), spans.len(), unrel.len(), rel.len());
         if shared.is_empty() && spans.is_empty() {
             // the original single stream: rel frames then unrel frames,
             // interleaved across DGRAM_MAX datagrams, nseg = the stream's
@@ -891,6 +892,7 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(
         // by iovec, the records never copied. The wire order: after the
         // rel lane (the enters INFO), before the tick's TICK_END.
         let span_base = blk_base + sb;
+        eprintln!("DBG spanspath: entering with {} spans, nseg={}, span_base={}", spans.len(), nseg, span_base);
         for (i, (r0, r1)) in spans.iter().enumerate() {
             let cnt = (r1 - r0) / 13;
             let mut h = tx.buf();
