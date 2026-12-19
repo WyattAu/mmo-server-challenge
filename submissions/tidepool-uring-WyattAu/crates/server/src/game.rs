@@ -2147,6 +2147,30 @@ struct Prof {
     send_us: u64,
 }
 
+/// The Instant -> the CLOCK_MONOTONIC timespec for the absolute sleep:
+/// one (kernel ns, Instant) pair captured at the first call, the targets
+/// offset from it. The two clocks share the epoch on Linux, so the skew
+/// is microseconds — far under the tick period.
+static CLOCK_BASE: std::sync::OnceLock<(u64, Instant)> = std::sync::OnceLock::new();
+
+fn clock_base() -> (u64, Instant) {
+    *CLOCK_BASE.get_or_init(|| {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64, Instant::now())
+    })
+}
+
+fn next_tick_timespec(at: Instant) -> libc::timespec {
+    let (base_ns, base_inst) = clock_base();
+    let delta = at.saturating_duration_since(base_inst).as_nanos() as u64;
+    let target_ns = base_ns + delta;
+    libc::timespec {
+        tv_sec: (target_ns / 1_000_000_000) as libc::time_t,
+        tv_nsec: (target_ns % 1_000_000_000) as libc::c_long,
+    }
+}
+
 pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
     let mut scratch = Vec::new();
     let start = Instant::now();
@@ -2224,9 +2248,24 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         }
 
         next += TICK;
+        // the ABSOLUTE monotonic tick clock (the DOORBUSTER technique): the
+        // sleep targets the tick's absolute CLOCK_MONOTONIC deadline, so the
+        // scheduler's relative-sleep drift cannot accumulate into the phase.
+        // Hopelessly-behind resets stay, preserving the catch-up semantics.
         let now = Instant::now();
         if next > now {
-            std::thread::sleep(next - now);
+            let target = next_tick_timespec(next);
+            let mut remain = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            loop {
+                let r = unsafe { libc::clock_nanosleep(libc::CLOCK_MONOTONIC, libc::TIMER_ABSTIME, &target, &mut remain) };
+                if r == 0 || r == libc::EINTR {
+                    if r == 0 {
+                        break;
+                    }
+                    continue; // EINTR: finish the remaining sleep
+                }
+                break; // any other error: fall through, the tick is late
+            }
         } else {
             prof.late += 1;
             if now - next > Duration::from_secs(1) {
