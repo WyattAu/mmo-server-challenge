@@ -461,10 +461,28 @@ struct Out {
     buf: Vec<u8>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     segs: usize,
-    /// Stormfall: the shared row-run block — when set, the iovec points
-    /// INTO the Arc at [start, end) (no copy), exact-length datagram
-    /// (segs = 1)
-    shared: Option<(Arc<Vec<u8>>, u32, u32)>,
+    /// Stormfall: the shared payload — when set, an iovec points INTO the
+    /// Arc (no copy), exact-length datagram (segs = 1)
+    shared: Option<Span>,
+}
+
+/// The shared payload's span: the row-run blocks carry the byte offsets,
+/// the zero-copy STATE spans carry the record offsets (13 bytes each).
+pub enum Span {
+    Bytes(Arc<Vec<u8>>, u32, u32),
+    Records(Arc<Vec<[u8; 13]>>, u32, u32),
+}
+
+impl Span {
+    /// (the base pointer, the byte length) of the span's iovec
+    fn ptr_len(&self) -> (*const u8, usize) {
+        match self {
+            Span::Bytes(a, st, en) => (unsafe { a.as_ptr().add(*st as usize) }, (*en - *st) as usize),
+            // the spans carry the BYTE offsets already (the tail pushes
+            // record_index * 13) — do not scale again
+            Span::Records(a, st, en) => (unsafe { a.as_ptr().cast::<u8>().add(*st as usize) }, (*en - *st) as usize),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -565,10 +583,10 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
             sin_zero: [0; 8],
         });
         iov_at.push(iovs.len());
-        if let Some((a, st, en)) = &o.shared {
+        if let Some(span) = &o.shared {
             iovs.push(libc::iovec { iov_base: o.buf.as_ptr() as *mut _, iov_len: o.buf.len() });
-            let ptr = unsafe { a.as_ptr().add(*st as usize) };
-            iovs.push(libc::iovec { iov_base: ptr as *mut _, iov_len: (*en - *st) as usize });
+            let (ptr, len) = span.ptr_len();
+            iovs.push(libc::iovec { iov_base: ptr as *mut _, iov_len: len });
             iov_n.push(2);
             segs.push(1);
         } else {
@@ -617,11 +635,13 @@ fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
 fn send_batch(sock: &UdpSocket, q: &[Out]) -> (usize, usize) {
     let (mut dropped, mut bytes) = (0, 0);
     for o in q {
-        if let Some((a, st, en)) = &o.shared {
+        if let Some(span) = &o.shared {
             // one datagram: the per-viewer header + the shared payload span
-            let mut d = Vec::with_capacity(o.buf.len() + (*en - *st) as usize);
+            let (ptr, len) = span.ptr_len();
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let mut d = Vec::with_capacity(o.buf.len() + len);
             d.extend_from_slice(&o.buf);
-            d.extend_from_slice(&a[*st as usize..*en as usize]);
+            d.extend_from_slice(slice);
             match sock.send_to(&d, o.addr) {
                 Ok(n) => bytes += n,
                 Err(_) => dropped += 1,
@@ -777,7 +797,7 @@ fn split_tick_end(unrel: &[u8]) -> (Option<Vec<u8>>, &[u8]) {
 /// (`events`, the shared broadcast chunks, `rel`) are added to the client's
 /// resend queue, then everything due goes out with the unreliable snapshot.
 /// Returns the bytes queued.
-pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(Arc<Vec<u8>>, u32, u32)], rel: &[u8], unrel: &[u8], tick: u32, stats: &NetStats) -> u64 {
+pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(Arc<Vec<u8>>, u32, u32)], spans: &[(u32, u32)], crecs: &std::sync::Arc<Vec<[u8; 13]>>, rel: &[u8], unrel: &[u8], tick: u32, stats: &NetStats) -> u64 {
     let mut st = s.st.lock().unwrap();
     let st = &mut *st;
     let add = |st: &mut SessState, body: Body| {
@@ -801,7 +821,7 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
         let hdr = (s.id, st.recv_next, tick, st.next_seq);
-        if shared.is_empty() {
+        if shared.is_empty() && spans.is_empty() {
             // the original single stream: rel frames then unrel frames,
             // interleaved across DGRAM_MAX datagrams, nseg = the stream's
             // own count
@@ -848,7 +868,7 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(
         let tail_empty = tail_packed == 1 && tail_frames == 0 && unrel_state.is_empty();
         let sb = shared.len();
         let te_segs = usize::from(te.is_some());
-        let n_total = (if tail_empty { 0 } else { tail_packed }) + sb + te_segs;
+        let n_total = (if tail_empty { 0 } else { tail_packed }) + sb + te_segs + spans.len();
         let nseg = n_total.min(255) as u8;
         let (buf, tail_segs) = pk.finish(nseg);
         let mut total = 0u64;
@@ -864,11 +884,34 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(
             let mut h = tx.buf();
             put_data_header(&mut h, s.id, st.recv_next, tick, st.next_seq, (blk_base + i) as u8, nseg);
             total += (*en - *st_span) as u64;
-            tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf: h, segs: 1, shared: Some((blk.clone(), *st_span, *en)) }, stats);
+            tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf: h, segs: 1, shared: Some(Span::Bytes(blk.clone(), *st_span, *en)) }, stats);
         }
-        // TICK_END: the tick's last datagram
+        // the zero-copy STATE spans: one exact-length datagram per span —
+        // [the DATA hdr + the frame prefix (30B combined)][the crecs span]
+        // by iovec, the records never copied. The wire order: after the
+        // rel lane (the enters INFO), before the tick's TICK_END.
+        let span_base = blk_base + sb;
+        for (i, (r0, r1)) in spans.iter().enumerate() {
+            let cnt = (r1 - r0) / 13;
+            let mut h = tx.buf();
+            put_data_header(&mut h, s.id, st.recv_next, tick, st.next_seq, (span_base + i) as u8, nseg);
+            // the STATE frame prefix: [len u16][op u8][tick u32][count u16]
+            let frame_len = (7 + cnt as usize * 13) as u16;
+            h.extend_from_slice(&frame_len.to_le_bytes());
+            h.push(tide::proto::S_STATE);
+            h.extend_from_slice(&tick.to_le_bytes());
+            h.extend_from_slice(&cnt.to_le_bytes());
+            total += (*r1 - *r0) as u64;
+            tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf: h, segs: 1, shared: Some(Span::Records(crecs.clone(), *r0, *r1)) }, stats);
+        }
+        // TICK_END: the tick's last datagram — its seg base accounts for
+        // the spans (the fix: without it the TICK_END collides with the
+        // spans' segment indices and the ticks never complete)
         if let Some(te) = te {
-            let mut pk = Packer::new_at(tx.buf(), hdr, blk_base + sb);
+            // the seg base: past the tail AND the spans — otherwise the
+            // TICK_END collides with a span's segment index and the tick's
+            // parts reassembly never completes
+            let mut pk = Packer::new_at(tx.buf(), hdr, blk_base + sb + spans.len());
             pk.unrel(&te);
             let (buf, segs) = pk.finish(nseg);
             total += buf.len() as u64;

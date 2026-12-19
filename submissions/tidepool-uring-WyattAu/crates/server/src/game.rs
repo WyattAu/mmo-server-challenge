@@ -108,6 +108,9 @@ struct View {
     /// byte end) handed to send_tick; the sendmmsg iovec points INTO the
     /// Arc at the viewer's contiguous span (no copy)
     shared: Vec<(Arc<Vec<u8>>, u32, u32)>,
+    /// Stormfall: the zero-copy STATE spans — the (record start, record
+    /// end) ranges into the crecs Arc; each is one datagram's payload
+    spans: Vec<(u32, u32)>,
 }
 
 struct Grid {
@@ -183,7 +186,12 @@ pub struct World {
     // Stormfall: the cell-ordered STATE records (the same order as the
     // grid's items) — the fanout copies the visible players' records as
     // contiguous ranges instead of ~180 scattered 13-byte memcpys
-    crecs: Vec<[u8; STATE_RECORD]>,
+    /// the cell-ordered records, shared with the span datagrams by the Arc
+    /// (the zero-copy: the sendmmsg iovecs point into this buffer; the
+    /// clones drop in the synchronous send before the next encode)
+    crecs: std::sync::Arc<Vec<[u8; STATE_RECORD]>>,
+    /// the scatter's working buffer, swapped into the Arc each tick
+    crecs_scratch: Vec<[u8; STATE_RECORD]>,
     /// slot -> the crecs position (the cell-ordered index); the fanout's
     /// range copies address the crecs through it
     cinv: Vec<u32>,
@@ -218,6 +226,8 @@ pub struct World {
     joins: Vec<u32>,
     /// the STORMFALL_SHARED gate, read once
     shared_cells: bool,
+    /// the STORMFALL_SPANS gate: the zero-copy STATE span datagrams
+    spans_mode: bool,
     /// the fanout's internal split: prep+par_iter vs the flush barrier
     fan_prep_us: u64,
     fan_flush_us: u64,
@@ -310,7 +320,7 @@ struct FanCtx<'a> {
     chat_idx: &'a [u32],
     chats: &'a [String],
     recs: &'a [[u8; STATE_RECORD]],
-    crecs: &'a [[u8; STATE_RECORD]],
+    crecs: &'a std::sync::Arc<Vec<[u8; STATE_RECORD]>>,
     cinv: &'a [u32],
     bob: &'a [(i8, i8)],
     grid: &'a Grid,
@@ -322,6 +332,8 @@ struct FanCtx<'a> {
     ablation_scan: bool,
     /// the slots that joined this tick (the nearby path's fresh spawns)
     joins: &'a [u32],
+    /// the zero-copy STATE span mode
+    spans_mode: bool,
     udp: bool,
 }
 
@@ -347,7 +359,8 @@ impl World {
             names: Vec::new(),
             boat_lv: Vec::new(),
             layers: Vec::new(),
-            crecs: Vec::new(),
+            crecs: std::sync::Arc::new(Vec::new()),
+            crecs_scratch: Vec::new(),
             cinv: Vec::new(),
             drops: Vec::new(),
             warn_victims: Vec::new(),
@@ -362,6 +375,7 @@ impl World {
             // ~10-30). STORMFALL_SHARED=1 opts in to the current form.
             shared_cells: std::env::var("STORMFALL_SHARED").as_deref() == Ok("1"),
             ablation_scan: std::env::var("STORMFALL_ABLATION").as_deref() == Ok("scan"),
+            spans_mode: std::env::var("STORMFALL_SPANS").as_deref() == Ok("1"),
             market: vec![0.0; game().species.len()],
             demand: [0; 2],
             joins: Vec::new(),
@@ -417,7 +431,6 @@ impl World {
             self.names.push(String::new());
             self.boat_lv.push(0);
             self.layers.push(0);
-            self.crecs.push([0; STATE_RECORD]);
             self.cinv.push(0);
             self.hp.push(100);
             self.dead.push(false);
@@ -1600,6 +1613,9 @@ impl World {
         // Step 3: the prefix over the occupied cells only
         let (wcounts, wdirty) = (&gr.wcounts, &gr.wdirty);
         let nalive = wcounts.iter().map(|c| c.iter().sum::<u32>()).sum::<u32>() as usize;
+        let mut crecs_v = std::mem::take(&mut self.crecs_scratch);
+        crecs_v.clear();
+        crecs_v.resize(nalive, [0u8; STATE_RECORD]);
         {
             let start = &mut gr.start[..];
             start[0] = 0;
@@ -1631,12 +1647,11 @@ impl World {
         gr.py.resize(nalive, 0.0);
         gr.gid.resize(nalive, 0);
         gr.fl.resize(nalive, 0);
-        self.crecs.resize(nalive, [0u8; STATE_RECORD]);
         self.cinv.clear();
         self.cinv.resize(n, 0);
         {
             let (items, px, py, gid, fl) = (&mut gr.items, &mut gr.px, &mut gr.py, &mut gr.gid, &mut gr.fl);
-            let (crecs, cinv) = (&mut self.crecs, &mut self.cinv);
+            let (crecs, cinv) = (&mut crecs_v, &mut self.cinv);
             let (ids, changed, chat_idx) = (&self.ids, &self.changed, &self.chat_idx);
             let (wranks, wcounts) = (gr.wranks.iter_mut(), gr.wcounts.iter());
             let slot_cell = &gr.slot_cell[..n];
@@ -1673,6 +1688,7 @@ impl World {
                     cinv[q] = pos as u32;
                 }
             });
+            self.crecs = std::sync::Arc::new(std::mem::take(&mut crecs_v));
         }
         #[inline]
         fn start_read(start: &[u32], c: usize) -> u32 {
@@ -1764,6 +1780,7 @@ impl World {
             shared_cells: self.shared_cells,
             ablation_scan: self.ablation_scan,
             joins: &self.joins,
+            spans_mode: self.spans_mode,
             udp: self.udp,
         };
         let players = &self.players;
@@ -1785,13 +1802,14 @@ impl World {
                     view.out.clear();
                     view.unrel.clear();
                     view.shared.clear();
+                    view.spans.clear();
                     return (0, 0, 0);
                 }
                 let p = players[v].as_ref().unwrap();
                 let sh = match &p.shared {
                     Peer::Udp(s) => {
                         let ts = Instant::now();
-                        let n = crate::udp::send_tick(s, &view.events, &bchunks, &view.shared, &view.out, &view.unrel, ctx.tick, stats);
+                        let n = crate::udp::send_tick(s, &view.events, &bchunks, &view.shared, &view.spans, ctx.crecs, &view.out, &view.unrel, ctx.tick, stats);
                         view.events.clear();
                         view.out.clear();
                         view.unrel.clear();
@@ -1863,6 +1881,7 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
     tl.gone.clear();
     view.vis_new.clear();
     view.shared.clear();
+    view.spans.clear();
 
     let (vx, vy) = (c.xs[v], c.ys[v]);
     let tick = c.tick;
@@ -2153,6 +2172,28 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
         end(out, a);
     }
     {
+        // Stormfall: the zero-copy STATE spans — the sends' crecs runs
+        // become datagram payloads by iovec, the records never copied
+        if c.spans_mode && c.udp {
+            let mut i = 0;
+            while i < tl.sends.len() {
+                let start_pos = c.cinv[tl.sends[i] as usize] as u32;
+                let mut end_pos = start_pos + 1;
+                let mut j = i + 1;
+                while j < tl.sends.len() && c.cinv[tl.sends[j] as usize] as u32 == end_pos {
+                    end_pos += 1;
+                    j += 1;
+                }
+                // the datagram cap: 105 records ((1400 - 30) / 13)
+                let mut k = start_pos;
+                while k < end_pos {
+                    let cnt = (end_pos - k).min(105) as u32;
+                    view.spans.push((k * 13, (k + cnt) * 13));
+                    k += cnt;
+                }
+                i = j;
+            }
+        } else {
         // over UDP each STATE frame must fit in a datagram
         // (over UDP the packer splits STATE frames to fit datagrams)
         let (st, per) = if c.udp { (&mut view.unrel, STATE_MAX_RECORDS) } else { (&mut *out, STATE_MAX_RECORDS) };
@@ -2191,6 +2232,7 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
             }
             end(st, a);
         }
+        }
         // Tidepool extension: bobbers of the players just sent
         tl.bobs.clear();
         for &q in &tl.sends {
@@ -2201,6 +2243,7 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
         }
         tl.bobs.extend(tl.bobs_extra.iter().copied());
         tl.bobs_extra.clear();
+        let st = if c.udp { &mut view.unrel } else { &mut *out };
         for chunk in tl.bobs.chunks(BOBBERS_MAX) {
             let a = begin(st, S_BOBBERS);
             st.u32(tick).u16(chunk.len() as u16);
