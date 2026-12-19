@@ -31,7 +31,7 @@ const AOI: f32 = 150.0;
 const AOI_KEEP: f32 = 155.0;
 const NEAR: f32 = 50.0;
 const FAR_EVERY: u32 = 4;
-const CELL: f32 = 25.0;
+const CELL: f32 = 30.0;
 const GRID: usize = (WORLD / CELL) as usize; // 400
 // Each row of cells is scanned only across the width of the AOI_KEEP circle
 // at that row's nearest edge, so the scanned area hugs the circle.
