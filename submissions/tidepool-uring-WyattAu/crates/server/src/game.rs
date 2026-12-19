@@ -97,8 +97,10 @@ struct Player {
 
 #[derive(Default)]
 struct View {
-    vis: Vec<(u32, u32)>, // (slot, id) visible last tick
+    vis: Vec<(u32, u32)>, // (slot, id) the cached visible set (the last survey's)
     vis_new: Vec<(u32, u32)>,
+    /// the tick of the last full survey — the stamps' validity reference
+    last_survey: u32,
     out: Vec<u8>,
     unrel: Vec<u8>,  // UDP only: STATE + TICK_END, sent unreliably
     events: Vec<u8>, // self events produced during the sim phase
@@ -207,6 +209,10 @@ pub struct World {
     /// selling floods the market and the price drops; the decay recovers
     /// it when a species stops getting hammered.
     market: Vec<f64>,
+    /// the slots that joined THIS tick — the survey/nearby split's fresh
+    /// spawn feed: the off-survey ticks catch new players through it
+    /// instead of a full AOI scan
+    joins: Vec<u32>,
     /// the STORMFALL_SHARED gate, read once
     shared_cells: bool,
     /// the fanout's internal split: prep+par_iter vs the flush barrier
@@ -258,10 +264,9 @@ thread_local! {
 
 #[derive(Default)]
 struct Tl {
-    // per slot: (generation << 32) | player id, so one read tells whether
-    // this exact player was visible last tick (a reused slot can't match)
+    // per slot: (survey_tick << 32) | player id — a slot is "seen" while
+    // the tick is at most 4 past the survey tick and the id matches
     stamp: Vec<u64>,
-    gen: u32,
     sends: Vec<u32>,
     enters: Vec<u32>,
     chat_from: Vec<u32>,
@@ -269,6 +274,8 @@ struct Tl {
     // Stormfall: bobbers of block-cell players (their STATE rides the
     // shared blocks, so tl.sends doesn't carry them)
     bobs_extra: Vec<(u32, (i8, i8))>,
+    // the slots that left the cached set this tick — the shared leaf feed
+    gone: Vec<(u32, u32)>,
 }
 
 /// Bobber entries per S_BOBBERS frame (keeps a frame inside one datagram).
@@ -310,6 +317,8 @@ struct FanCtx<'a> {
     shared_cells: bool,
     /// the STORMFALL_ABLATION=scan gate, read once (not per view per tick)
     ablation_scan: bool,
+    /// the slots that joined this tick (the nearby path's fresh spawns)
+    joins: &'a [u32],
     udp: bool,
 }
 
@@ -351,6 +360,7 @@ impl World {
             shared_cells: std::env::var("STORMFALL_SHARED").as_deref() == Ok("1"),
             ablation_scan: std::env::var("STORMFALL_ABLATION").as_deref() == Ok("scan"),
             market: vec![0.0; game().species.len()],
+            joins: Vec::new(),
             fan_prep_us: 0,
             fan_flush_us: 0,
             hp: Vec::new(),
@@ -427,8 +437,11 @@ impl World {
         // rule: everyone starts on foot)
         let (mut x, mut y) = (0.0, 0.0);
         for _ in 0..64 {
-            y = 200.0 + (id as f64 * 0.618033988749895) % 1.0 * 9600.0;
-            x = terrain::coast_x(y) - 10.0 - (self.rng.f64() * 60.0);
+            y = 200.0 + self.rng.f64() * 9600.0;
+            // the inland depth clamps to the coast: the out-of-world x
+            // saturates the cell cast to column 0 (land) and the spawn
+            // lands outside the map the bot's own map rejects
+            x = terrain::coast_x(y) - 10.0 - self.rng.f64() * (terrain::coast_x(y) - 12.0).max(0.0);
             if self.map.allowed_at(x as f32, y as f32, terrain::LAYER_FOOT) {
                 break;
             }
@@ -438,6 +451,7 @@ impl World {
             }
         }
         self.alive[slot] = true;
+        self.joins.push(slot as u32);
         self.ids[slot] = id;
         self.xs[slot] = x as f32;
         self.ys[slot] = y as f32;
@@ -1704,6 +1718,7 @@ impl World {
         // the tick's broadcast bytes, shared by every connection without copying
         let bcast = Arc::new(std::mem::take(&mut self.bcast));
         let bchunks = if self.udp { crate::udp::chunk_broadcast(&bcast) } else { Vec::new() };
+        let joins = std::mem::take(&mut self.joins);
         let ctx = FanCtx {
             tick: self.tick,
             alive: &self.alive,
@@ -1725,6 +1740,7 @@ impl World {
             shared: &self.shared,
             shared_cells: self.shared_cells,
             ablation_scan: self.ablation_scan,
+            joins: &self.joins,
             udp: self.udp,
         };
         let players = &self.players;
@@ -1812,30 +1828,99 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
     if tl.stamp.len() < n {
         tl.stamp.resize(n, 0);
     }
-    tl.gen = tl.gen.wrapping_add(2);
-    if tl.gen < 2 {
-        tl.stamp.iter_mut().for_each(|s| *s = 0);
-        tl.gen = 2;
-    }
-    let was = (tl.gen as u64) << 32;
-    let kept = ((tl.gen + 1) as u64) << 32;
-    for &(idx, id) in &view.vis {
-        tl.stamp[idx as usize] = was | id as u64;
-    }
+    // the stamps are (survey_tick << 32 | id): a slot is "seen" if its
+    // stamp is at most 4 ticks old and the id matches. The survey branch
+    // writes the current tick's stamps; the nearby ticks leave them stale
+    // (still within the 4-tick validity), so the hysteresis and the
+    // enter/leave edges hold across the 4-tick cycle.
     tl.sends.clear();
     tl.enters.clear();
     tl.chat_from.clear();
     tl.bobs_extra.clear();
+    tl.gone.clear();
     view.vis_new.clear();
     view.shared.clear();
 
     let (vx, vy) = (c.xs[v], c.ys[v]);
     let tick = c.tick;
     let blocks = c.shared_cells && c.udp;
+    // THE SURVEY PHASE: a quarter of the viewers run the full AOI scan per
+    // tick, staggered by the slot; the other three ticks iterate the cached
+    // set (the DOORBUSTER survey/nearby split). The record mandates hold:
+    // the near players ride out every tick from the cache, the far on their
+    // due/changed flags, and the fresh joins are caught through the join
+    // list. The scan cost divides by 4.
+    let survey = (v as u32 & 3) == (tick & 3);
     const R: f32 = AOI_KEEP;
+    let g = c.grid;
+    if !survey {
+        // THE NEARBY PATH: the cached set re-measured — no grid walk.
+        for &(q, id) in &view.vis {
+            let qu = q as usize;
+            let ok = qu < n
+                && c.alive[qu]
+                && c.ids[qu] == id && {
+                let dx = c.xs[qu] - vx;
+                let dy = c.ys[qu] - vy;
+                dx * dx + dy * dy <= AOI_KEEP * AOI_KEEP
+            };
+            if !ok {
+                tl.gone.push((q, id));
+                continue;
+            }
+            let f = c.grid.fl[c.cinv[qu] as usize];
+            let dx = c.xs[qu] - vx;
+            let dy = c.ys[qu] - vy;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= NEAR * NEAR || f & (FL_CHANGED | FL_DUE) != 0 {
+                tl.sends.push(qu as u32);
+            }
+            if f & FL_CHAT != 0 && d2 <= AOI * AOI {
+                tl.chat_from.push(qu as u32);
+            }
+            let bb = c.bob[qu];
+            if bb != (0, 0) {
+                tl.bobs_extra.push((c.ids[qu], bb));
+            }
+        }
+        // prune the cached set (the gone entries already collected)
+        view.vis.retain(|&(q, id)| {
+            let qu = q as usize;
+            let ok = qu < n && c.alive[qu] && c.ids[qu] == id && {
+                let dx = c.xs[qu] - vx;
+                let dy = c.ys[qu] - vy;
+                dx * dx + dy * dy <= AOI_KEEP * AOI_KEEP
+            };
+            ok
+        });
+        // the fresh joins this tick: the enter + the record + the cache
+        for &q in c.joins {
+            let qu = q as usize;
+            if qu >= n || !c.alive[qu] {
+                continue;
+            }
+            let dx = c.xs[qu] - vx;
+            let dy = c.ys[qu] - vy;
+            let d2 = dx * dx + dy * dy;
+            if d2 > AOI * AOI {
+                continue;
+            }
+            let id = c.ids[qu];
+            tl.enters.push(qu as u32);
+            tl.sends.push(qu as u32);
+            view.vis.push((q, id));
+            tl.stamp[qu] = ((tick as u64) << 32) | id as u64;
+        }
+    } else {
+        // THE SURVEY: the full AOI scan — the stamps carry this tick, the
+        // hysteresis holds, and the scan's cell order becomes the cached
+        // set for the next three nearby ticks.
+        let last_survey = view.last_survey;
+        for &(idx, id) in &view.vis {
+            tl.stamp[idx as usize] = ((last_survey as u64) << 32) | id as u64;
+        }
     let (_, y0) = cell_xy(0.0, (vy - R).max(0.0));
     let (_, y1) = cell_xy(0.0, (vy + R).max(0.0));
-    let g = c.grid;
     for gy in y0..=y1 {
         // nearest vertical distance from the viewer to this row of cells
         let (top, bot) = (gy as f32 * CELL, (gy + 1) as f32 * CELL);
@@ -1914,11 +1999,12 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
                         continue;
                     }
                     let id = gid[k];
-                    let seen = tl.stamp[q] == was | id as u64;
+                    let st = tl.stamp[q];
+                    let seen = (tick.wrapping_sub((st >> 32) as u32) <= 4) && ((st & 0xFFFF_FFFF) == id as u64);
                     if !seen && d2 > AOI * AOI {
                         continue;
                     }
-                    tl.stamp[q] = kept | id as u64;
+                    tl.stamp[q] = ((tick as u64) << 32) | id as u64;
                     view.vis_new.push((q as u32, id));
                     if !seen {
                         tl.enters.push(q as u32);
@@ -1947,11 +2033,12 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
                     continue;
                 }
                 let id = gid[k];
-                let seen = tl.stamp[q] == was | id as u64;
+                let st = tl.stamp[q];
+                let seen = (tick.wrapping_sub((st >> 32) as u32) <= 4) && ((st & 0xFFFF_FFFF) == id as u64);
                 if !seen && d2 > AOI * AOI {
                     continue;
                 }
-                tl.stamp[q] = kept | id as u64;
+                tl.stamp[q] = ((tick as u64) << 32) | id as u64;
                 view.vis_new.push((q as u32, id));
                 let f = fl[k];
                 if !seen {
@@ -1993,8 +2080,20 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
             }
         }
     }
+    }
     if c.chat_idx[v] != NONE {
         tl.chat_from.push(v as u32);
+    }
+    // the survey's gone list: the cached entries the scan didn't touch (the
+    // d2 passed the KEEP hysteresis or the slot died) — they leave now
+    if survey {
+        for &(idx, id) in &view.vis {
+            let st = tl.stamp[idx as usize];
+            let still = (tick.wrapping_sub((st >> 32) as u32) == 0) && ((st & 0xFFFF_FFFF) == id as u64);
+            if !still {
+                tl.gone.push((idx, id));
+            }
+        }
     }
 
     let out = &mut view.out;
@@ -2062,25 +2161,22 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
             end(st, a);
         }
     }
-    // leaves: anything visible last tick that isn't kept
+    // leaves: anything that left the cached set this tick (the survey's
+    // untouched entries + the nearby's prunes), emitted from tl.gone
     let mut leaves_at = usize::MAX;
     let mut nleave = 0usize;
-    for &(idx, id) in &view.vis {
-        let i = idx as usize;
-        let still = tl.stamp[i] == kept | id as u64;
-        if !still {
-            if leaves_at == usize::MAX || nleave == if c.udp { LEAVE_UDP_IDS } else { LEAVE_MAX_IDS } {
-                if leaves_at != usize::MAX {
-                    patch_count(out, leaves_at, nleave);
-                    end(out, leaves_at);
-                }
-                leaves_at = begin(out, S_LEAVE);
-                out.u32(tick).u16(0);
-                nleave = 0;
+    for &(idx, id) in &tl.gone {
+        if leaves_at == usize::MAX || nleave == if c.udp { LEAVE_UDP_IDS } else { LEAVE_MAX_IDS } {
+            if leaves_at != usize::MAX {
+                patch_count(out, leaves_at, nleave);
+                end(out, leaves_at);
             }
-            out.u32(id);
-            nleave += 1;
+            leaves_at = begin(out, S_LEAVE);
+            out.u32(tick).u16(0);
+            nleave = 0;
         }
+        out.u32(id);
+        nleave += 1;
     }
     if leaves_at != usize::MAX {
         patch_count(out, leaves_at, nleave);
@@ -2096,7 +2192,14 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
     let a = begin(te, S_TICK_END);
     te.u32(tick).u32(c.move_seq[v]).f32(vx).f32(vy).u8(c.states[v]).u8(c.layers[v]);
     end(te, a);
-    std::mem::swap(&mut view.vis, &mut view.vis_new);
+    if survey {
+        view.last_survey = tick;
+        std::mem::swap(&mut view.vis, &mut view.vis_new);
+        // the nearby branches push the fresh joins onto the vis directly;
+        // the swap discards whatever they appended to vis_new — clean, since
+        // the joins already landed in view.vis on their join tick
+        view.vis_new.clear();
+    }
 }
 
 /// LEAVE count sits after the u16 len, u8 op and u32 tick.
