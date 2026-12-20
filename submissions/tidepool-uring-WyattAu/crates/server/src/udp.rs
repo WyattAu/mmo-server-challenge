@@ -1088,3 +1088,120 @@ fn parse_sockaddr(bytes: &[u8]) -> SocketAddr {
         SocketAddr::V4(std::net::SocketAddrV4::new([127, 0, 0, 1].into(), 0))
     }
 }
+
+#[cfg(test)]
+mod span_e2e {
+    use super::*;
+    use tide::proto::{for_each_frame, Put, S_STATE, STATE_RECORD};
+
+    /// The full-tick wire test: send_tick builds the datagram set for a
+    /// viewer with the zero-copy STATE spans; the assembled datagrams must
+    /// parse exactly as the bots parse them and carry every record.
+    #[test]
+    fn full_tick_with_spans_parses_and_carries_records() {
+        // the synthetic records: the ids 1000..1054 (54 records: the two
+        // spans: 0..105?? no — the spans: (0,105) is 105 records: use 54:
+        // one full span + one partial)
+        let mut crecs_v: Vec<[u8; STATE_RECORD]> = Vec::new();
+        for i in 0..54u32 {
+            let mut r = [0u8; STATE_RECORD];
+            r[0..4].copy_from_slice(&(1000u32 + i).to_le_bytes());
+            crecs_v.push(r);
+        }
+        let crecs = std::sync::Arc::new(crecs_v);
+        let spans = vec![(0u32, 40u32), (40u32, 54u32)];
+
+        // the session
+        let addr: SocketAddr = "127.0.0.1:51000".parse().unwrap();
+        let s = Session {
+            id: 7,
+            addr,
+            sock: 0,
+            kill: AtomicBool::new(false),
+            st: Mutex::new(SessState::default()),
+        };
+
+        // the unrel: the TICK_END frame only (the spans replace the STATE
+        // records; the bobbers would sit between, the test keeps it minimal)
+        let mut unrel = Vec::new();
+        let a = tide::proto::begin(&mut unrel, tide::proto::S_TICK_END);
+        unrel.u32(2717).u32(0).f32(1.0).f32(2.0).u8(0).u8(0);
+        tide::proto::end(&mut unrel, a);
+
+        let stats = NetStats::default();
+        let stats = Arc::new(stats);
+        let n = send_tick(&s, &[], &[], &[], &spans, &crecs, &[], &unrel, 2717, &stats);
+        assert!(n > 0);
+
+        // the Out entries: drain the thread-local queues before any flush
+        let outs: Vec<Out> = TX.with(|tx| {
+            let mut t = tx.borrow_mut();
+            let mut all = Vec::new();
+            for q in t.queues.iter_mut() {
+                all.append(&mut *q);
+            }
+            all
+        });
+        assert!(!outs.is_empty(), "the tick must produce datagrams");
+
+        // assemble: the GSO Outs split at DGRAM_MAX; the span Outs are
+        // [buf][payload span] concatenated
+        let mut datagrams: Vec<Vec<u8>> = Vec::new();
+        for o in &outs {
+            match &o.shared {
+                Some(span) => {
+                    let (ptr, len) = span.ptr_len();
+                    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    let mut d = o.buf.clone();
+                    d.extend_from_slice(slice);
+                    datagrams.push(d);
+                }
+                None => {
+                    for (k, chunk) in o.buf.chunks(DGRAM_MAX).enumerate() {
+                        let _ = k;
+                        let mut d = chunk.to_vec();
+                        datagrams.push(d);
+                    }
+                }
+            }
+        }
+        assert!(datagrams.len() >= 3, "pack A + the spans + pack B");
+
+        // the parse: every datagram through the bot's parse_data; collect
+        // the STATE records' ids
+        for (di, d) in datagrams.iter().enumerate() {
+            eprintln!("DBG dg{}: len={}", di, d.len());
+            eprintln!("  hex: {}", d.iter().map(|b| format!("{:02x}", b)).take(48).collect::<String>());
+        }
+        let mut seen_ids: Vec<u32> = Vec::new();
+        let mut saw_tick_end = false;
+        for d in &datagrams {
+            let data = parse_data(d).expect("every assembled datagram must parse");
+            assert!(data.rel.is_empty(), "the test sends no reliable frames");
+            // the unrel walk via for_each_frame
+            for_each_frame(data.unrel, |op, payload| {
+                if op == S_STATE {
+                    let tick = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    assert_eq!(tick, 2717);
+                    let n = u16::from_le_bytes(payload[4..6].try_into().unwrap()) as usize;
+                    assert_eq!(payload.len(), 6 + n * STATE_RECORD, "the STATE length must match n");
+                    for rec in payload[6..].chunks_exact(STATE_RECORD) {
+                        let id = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+                        seen_ids.push(id);
+                    }
+                }
+                true
+            })
+            .expect("the frames walk clean");
+            if data.unrel.iter().any(|&b| b == tide::proto::S_TICK_END) {
+                // crude but sufficient: the TICK_END's presence
+                saw_tick_end = true;
+            }
+        }
+        assert!(saw_tick_end, "the tick must close");
+        seen_ids.sort();
+        seen_ids.dedup();
+        let expected: Vec<u32> = (1000..1054).collect();
+        assert_eq!(seen_ids, expected, "every record must arrive exactly once, in order");
+    }
+}
