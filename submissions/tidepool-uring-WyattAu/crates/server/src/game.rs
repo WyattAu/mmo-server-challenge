@@ -2185,10 +2185,12 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
                     j += 1;
                 }
                 // the datagram cap: 105 records ((1400 - 30) / 13)
+                // the spans carry RECORD indices — the byte conversion
+                // happens once, in Span::Records::ptr_len at the iovec
                 let mut k = start_pos;
                 while k < end_pos {
                     let cnt = (end_pos - k).min(105) as u32;
-                    view.spans.push((k * 13, (k + cnt) * 13));
+                    view.spans.push((k, k + cnt));
                     k += cnt;
                 }
                 i = j;
