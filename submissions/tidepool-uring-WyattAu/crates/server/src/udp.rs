@@ -821,7 +821,6 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(
     TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
         let hdr = (s.id, st.recv_next, tick, st.next_seq);
-        eprintln!("DBG send: shared={} spans={} unrel={} rel={}", shared.len(), spans.len(), unrel.len(), rel.len());
         if shared.is_empty() && spans.is_empty() {
             // the original single stream: rel frames then unrel frames,
             // interleaved across DGRAM_MAX datagrams, nseg = the stream's
@@ -1109,7 +1108,9 @@ mod span_e2e {
             crecs_v.push(r);
         }
         let crecs = std::sync::Arc::new(crecs_v);
-        let spans = vec![(0u32, 40u32), (40u32, 54u32)];
+        // the spans: BYTE offsets into the crecs buffer (the tail pushes
+        // record_index * 13), matching send_tick's byte-offset convention
+        let spans = vec![(0u32, 40 * 13), (40 * 13, 54 * 13)];
 
         // the session
         let addr: SocketAddr = "127.0.0.1:51000".parse().unwrap();
@@ -1169,10 +1170,6 @@ mod span_e2e {
 
         // the parse: every datagram through the bot's parse_data; collect
         // the STATE records' ids
-        for (di, d) in datagrams.iter().enumerate() {
-            eprintln!("DBG dg{}: len={}", di, d.len());
-            eprintln!("  hex: {}", d.iter().map(|b| format!("{:02x}", b)).take(48).collect::<String>());
-        }
         let mut seen_ids: Vec<u32> = Vec::new();
         let mut saw_tick_end = false;
         for d in &datagrams {
