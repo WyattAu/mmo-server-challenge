@@ -492,3 +492,11 @@ html, body { overscroll-behavior: none; }
 
 /* the price tape in the fishdex */
 .dex .tape { display: block; margin-top: 3px; opacity: .9; }
+
+/* the catch ceremony: the rarity pulse on the modal card */
+.m-catch { animation: catch-pulse .7s ease-out; }
+@keyframes catch-pulse {
+  from { box-shadow: 0 0 0 8px var(--tier), 0 12px 40px rgba(0,0,0,.5); }
+  60% { box-shadow: 0 0 0 3px var(--tier); }
+  to { box-shadow: 0 0 0 0 transparent, 0 12px 40px rgba(0,0,0,.5); }
+}
