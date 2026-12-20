@@ -500,3 +500,7 @@ html, body { overscroll-behavior: none; }
   60% { box-shadow: 0 0 0 3px var(--tier); }
   to { box-shadow: 0 0 0 0 transparent, 0 12px 40px rgba(0,0,0,.5); }
 }
+
+/* the Fishdex collector's curve */
+.curve { color: #9FB8C9; font-size: 12px; margin: 4px 0 8px; font-style: italic; }
+.curve small { display: block; color: #5A7A8F; font-style: normal; }

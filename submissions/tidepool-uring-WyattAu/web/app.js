@@ -717,7 +717,28 @@ function renderUpgrades() {
 function renderDex() {
   let seen = 0;
   for (let i = 0; i < G.species.length; i++) if (wallet.dex & (1 << i)) seen++;
-  let html = `<div class="dex-head"><b>${seen}</b> of ${G.species.length} species caught<div class="save"><span style="width:${(seen / G.species.length * 100).toFixed(1)}%"></span></div></div>`;
+  // the collector's curve: the expected boxes to catch every remaining
+  // species (the coupon collector's problem, the rarity-weighted). The
+  // estimate: sum over the unseen of 1/p_i where p_i is the species' box
+  // share — the honest number the boxes' pity system works against.
+  const unseen = G.species.filter((s, i) => !(wallet.dex & (1 << i)));
+  let expectedBoxes = 0;
+  if (unseen.length && G.boxes && G.boxes.length) {
+    const box = G.boxes[0];
+    // the per-species box share: the spawn weights normalized over the
+    // species the box can roll (the approximation: the zone-agnostic)
+    const totalW = G.species.reduce((a, s) => a + (s.spawn_weight || 1), 0);
+    const pulls = unseen.map(s => {
+      const sp = G.species.find(x => x.name === s.name) || s;
+      const share = (sp.spawn_weight || 1) / totalW;
+      return 1 / Math.max(share, 0.001);
+    });
+    // the coupon collector: the expected pulls = sum(1/p) over the unseen,
+    // the boxes = the pulls / 3 (3 cards per box)
+    expectedBoxes = Math.round(pulls.reduce((a, b) => a + b, 0) / 3);
+  }
+  const curve = expectedBoxes ? `<div class="curve">~${expectedBoxes} boxes to complete the Fishdex <small>(the collector's math — the pity helps)</small></div>` : '';
+  let html = `<div class="dex-head"><b>${seen}</b> of ${G.species.length} species caught<div class="save"><span style="width:${(seen / G.species.length * 100).toFixed(1)}%"></span></div></div>${curve}`;
   let zone = -1;
   for (const s of G.species) {
     if (s.zone !== zone) {
