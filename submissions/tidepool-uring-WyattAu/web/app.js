@@ -1230,9 +1230,24 @@ function drawWater(t, y0, y1) {
   }
   // fish shadows: dark shapes wandering under the surface — the water has
   // to read as inhabited while you wait for the first bite
+  // the shadows school: the Reynolds flocking lite — each shadow drifts
+  // with its cell's current but leans toward the neighbor cells' heading,
+  // so nearby shadows align into loose schools instead of wandering alone
   const fcell = 90 * Math.max(1, 2.2 / zoom);
   const fx0 = Math.floor((cam.x - CW / 2 / zoom) / fcell), fx1 = Math.ceil((cam.x + CW / 2 / zoom) / fcell);
   const fy0 = Math.floor(y0 / fcell), fy1 = Math.ceil(y1 / fcell);
+  const schoolAng = (ix, iy, ph) => {
+    // the heading: the cell's own angle + the 4 neighbors' influence
+    let a = Math.sin(t / 9000 + ph * 2) * 0.6 + (hash(ix, iy, 7) > 0.7 ? 0 : Math.PI);
+    let n = 1;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nh = hash(ix + dx, iy + dy, 7);
+      if (nh < 0.38) continue;
+      a += Math.sin(t / 9000 + hash(ix + dx, iy + dy, 8) * 6.283 * 2) * 0.6 + (nh > 0.7 ? 0 : Math.PI);
+      n++;
+    }
+    return a / n;
+  };
   for (let iy = fy0; iy <= fy1; iy++) {
     for (let ix = fx0; ix <= fx1; ix++) {
       const h = hash(ix, iy, 7);
@@ -1243,7 +1258,7 @@ function drawWater(t, y0, y1) {
       if (wx < T.coastX(wy) + 26) continue;
       const len = (7 + h * 11) * zoom;
       const wid = len * 0.34;
-      const ang = Math.sin(t / 9000 + ph * 2) * 0.6 + (h > 0.7 ? 0 : Math.PI);
+      const ang = schoolAng(ix, iy, ph);
       const a = Math.max(0.04, 0.08 + Math.sin(t / 3000 + ph * 3) * 0.03);
       ctx.save(); ctx.translate(sx(wx), sy(wy)); ctx.rotate(ang);
       ctx.fillStyle = `rgba(8,42,64,${a})`;
