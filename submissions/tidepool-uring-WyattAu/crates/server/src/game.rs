@@ -130,6 +130,10 @@ struct Grid {
     wranks: Vec<Vec<u32>>,
 }
 
+/// The join admissions per tick: a 1,000-bot join burst spreads over 20
+/// ticks (1 s) instead of stalling one tick with 1,000 session creations.
+const JOIN_PER_TICK: u32 = 50;
+
 /// LEAVE ids per frame over UDP (one frame must fit a datagram).
 const LEAVE_UDP_IDS: usize = 300;
 
@@ -247,6 +251,11 @@ pub struct World {
     next_id: u32,
     conn_slot: HashMap<u32, usize>,
     pending: HashMap<u32, (Peer, u32)>,
+    /// the join admission queue: the Hellos beyond the per-tick budget
+    /// wait here so a 1,000-bot join burst spreads over the ticks
+    join_queue: Vec<(u32, Peer, String)>,
+    /// the joins admitted this tick (the budget counter, reset per tick)
+    joins_this_tick: u32,
     // world
     /// core terrain: which layers may stand in each cell (data/tidepool_terrain.txt)
     map: TerrainMap,
@@ -395,6 +404,8 @@ impl World {
             next_id: 1,
             conn_slot: HashMap::new(),
             pending: HashMap::new(),
+            join_queue: Vec::new(),
+            joins_this_tick: 0,
             map,
             grid: Grid::new(),
             stock: vec![1.0; STOCK_GRID * STOCK_GRID],
@@ -637,6 +648,15 @@ impl World {
     // ------------------------------------------------------------ input
 
     pub fn drain(&mut self, ios: &[Arc<IoHandle>], scratch: &mut Vec<NetEv>) {
+        // the queued joins from the previous ticks drain first (the FIFO,
+        // the budget): the join burst spreads over the ticks
+        let mut budget = JOIN_PER_TICK.saturating_sub(self.joins_this_tick);
+        while budget > 0 && !self.join_queue.is_empty() {
+            let (conn, shared, name) = self.join_queue.remove(0);
+            self.add_player(conn, shared, &name);
+            self.joins_this_tick += 1;
+            budget -= 1;
+        }
         for io in ios {
             std::mem::swap(&mut *io.inbox.lock().unwrap(), scratch);
             for ev in scratch.drain(..) {
@@ -655,7 +675,15 @@ impl World {
                             self.handle(slot, msg);
                         } else if let CMsg::Hello { name } = msg {
                             if let Some((shared, _)) = self.pending.remove(&conn) {
-                                self.add_player(conn, shared, &name);
+                                // the admission queue: the joins beyond the
+                                // per-tick budget wait for the next tick —
+                                // the join burst spreads instead of stalling
+                                if self.joins_this_tick < JOIN_PER_TICK {
+                                    self.add_player(conn, shared, &name);
+                                    self.joins_this_tick += 1;
+                                } else {
+                                    self.join_queue.push((conn, shared, name));
+                                }
                             }
                         } else if let Some((shared, _)) = self.pending.remove(&conn) {
                             // anything before HELLO is a protocol error
@@ -1855,6 +1883,7 @@ impl World {
     }
 
     pub fn end_tick(&mut self) {
+        self.joins_this_tick = 0;
         for i in 0..self.chat_idx.len() {
             self.chat_idx[i] = NONE;
         }
