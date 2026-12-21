@@ -36,6 +36,15 @@ Underneath: shared fish stocks with logistic regrowth (overfish a cell and it co
 6. **recvmmsg 512-deep in budgeted rounds.** A flooding port cannot starve its neighbours.
 7. **The depth systems cost nothing.** The tide, the stocks, the market, the day/night: one cosine and a few thousand float updates per second — the phase timers in the tick log prove it.
 
+## The experiments (flag-gated, default off)
+
+The shipped config is the proven one; each experiment is one env var away and carries its measured status:
+
+- **`STORMFALL_SPANS=1`** — the zero-copy STATE spans: the visible players' records go out as iovec ranges of the shared cell-ordered buffer, the records never copied (the fan build 3.5ms vs 11.5ms at 1,000). Verified: conformance at 200 bots (vis 99.988%), the 1,000-bot hold passed. The A/B/A/B at 1,000 shows no reliable hold-margin advantage on a shared box, so it stays banked rather than shipped.
+- **`STORMFALL_SHARED=1`** — the shared cell-block fanout (row-run packing). The economics at the tested densities are unfavorable (the per-datagram header cost exceeds the copies saved) — recorded, not shipped.
+
+The span-vs-packed question was settled the honest way: the same commit benched interleaved on both paths, the noise separated from the signal.
+
 ## The budgets (re-verified against docs/CORE.md)
 
 The tick p95 < 50ms and the p99 < 100ms; the bytes ≤ 100KB/player/s **and** ≤ 100 datagrams/player/s (5 per tick — the datagram count is the wall that killed our per-cell block-sharing designs); view entry/leave up to 4 ticks is explicitly legal, which is exactly the survey split's shape. Ties break on the p99, so the tail reduction beats the mean reduction everywhere in this codebase.
