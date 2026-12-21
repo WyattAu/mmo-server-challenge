@@ -108,9 +108,9 @@ struct View {
     /// byte end) handed to send_tick; the sendmmsg iovec points INTO the
     /// Arc at the viewer's contiguous span (no copy)
     shared: Vec<(Arc<Vec<u8>>, u32, u32)>,
-    /// Stormfall: the zero-copy STATE spans — the (record start, record
-    /// end) ranges into the crecs Arc; each is one datagram's payload
-    spans: Vec<(u32, u32)>,
+    /// Stormfall: the zero-copy STATE spans — the record-index ranges
+    /// into the crecs Arc; each is one datagram's payload
+    spans: Vec<crate::udp::RecordSpan>,
 }
 
 struct Grid {
@@ -2219,7 +2219,7 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
                 let mut k = start_pos;
                 while k < end_pos {
                     let cnt = (end_pos - k).min(105) as u32;
-                    view.spans.push((k, k + cnt));
+                    view.spans.push(crate::udp::RecordSpan::new(k, k + cnt));
                     k += cnt;
                 }
                 i = j;

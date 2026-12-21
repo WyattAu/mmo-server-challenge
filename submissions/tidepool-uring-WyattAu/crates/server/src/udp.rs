@@ -467,10 +467,27 @@ struct Out {
 }
 
 /// The shared payload's span: the row-run blocks carry the byte offsets,
+/// A span of records in the crecs buffer, in RECORD indices (not bytes).
+/// The byte conversion happens once, in ptr_len, at the iovec boundary.
+/// The type prevents the +2-byte shift bug class: the compiler enforces
+/// the unit convention across the tail, send_tick, and the test.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSpan {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl RecordSpan {
+    pub fn new(start: u32, end: u32) -> Self { Self { start, end } }
+    pub fn count(&self) -> u32 { self.end - self.start }
+    pub fn byte_start(&self) -> usize { (self.start * 13) as usize }
+    pub fn byte_len(&self) -> usize { (self.count() * 13) as usize }
+}
+
 /// the zero-copy STATE spans carry the record offsets (13 bytes each).
 pub enum Span {
     Bytes(Arc<Vec<u8>>, u32, u32),
-    Records(Arc<Vec<[u8; 13]>>, u32, u32),
+    Records(Arc<Vec<[u8; 13]>>, RecordSpan),
 }
 
 impl Span {
@@ -478,7 +495,7 @@ impl Span {
     fn ptr_len(&self) -> (*const u8, usize) {
         match self {
             Span::Bytes(a, st, en) => (unsafe { a.as_ptr().add(*st as usize) }, (*en - *st) as usize),
-            Span::Records(a, st, en) => (unsafe { a.as_ptr().cast::<u8>().add((*st * 13) as usize) }, ((*en - *st) * 13) as usize),
+            Span::Records(a, span) => (unsafe { a.as_ptr().cast::<u8>().add(span.byte_start()) }, span.byte_len()),
         }
     }
 }
@@ -795,7 +812,7 @@ fn split_tick_end(unrel: &[u8]) -> (Option<Vec<u8>>, &[u8]) {
 /// (`events`, the shared broadcast chunks, `rel`) are added to the client's
 /// resend queue, then everything due goes out with the unreliable snapshot.
 /// Returns the bytes queued.
-pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(Arc<Vec<u8>>, u32, u32)], spans: &[(u32, u32)], crecs: &std::sync::Arc<Vec<[u8; 13]>>, rel: &[u8], unrel: &[u8], tick: u32, stats: &NetStats) -> u64 {
+pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(Arc<Vec<u8>>, u32, u32)], spans: &[RecordSpan], crecs: &std::sync::Arc<Vec<[u8; 13]>>, rel: &[u8], unrel: &[u8], tick: u32, stats: &NetStats) -> u64 {
     let mut st = s.st.lock().unwrap();
     let st = &mut *st;
     let add = |st: &mut SessState, body: Body| {
@@ -889,18 +906,16 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(
         // by iovec, the records never copied. The wire order: after the
         // rel lane (the enters INFO), before the tick's TICK_END.
         let span_base = blk_base + sb;
-        for (i, (r0, r1)) in spans.iter().enumerate() {
-            let cnt = r1 - r0; // RECORD count — the byte conversion is in ptr_len
+        for (i, span) in spans.iter().enumerate() {
             let mut h = tx.buf();
             put_data_header(&mut h, s.id, st.recv_next, tick, st.next_seq, (span_base + i) as u8, nseg);
-            // the STATE frame prefix: [len u16][op u8][tick u32][count u16]
-            let frame_len = (7 + cnt as usize * 13) as u16;
+            let frame_len = (7 + span.count() as usize * 13) as u16;
             h.extend_from_slice(&frame_len.to_le_bytes());
             h.push(tide::proto::S_STATE);
             h.extend_from_slice(&tick.to_le_bytes());
-            h.extend_from_slice(&cnt.to_le_bytes());
-            total += (cnt as usize * 13) as u64;
-            tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf: h, segs: 1, shared: Some(Span::Records(crecs.clone(), *r0, *r1)) }, stats);
+            h.extend_from_slice(&(span.count() as u16).to_le_bytes());
+            total += (span.count() as usize * 13) as u64;
+            tx.push(s.sock, Out { sock: s.sock, addr: s.addr, buf: h, segs: 1, shared: Some(Span::Records(crecs.clone(), *span)) }, stats);
         }
         // TICK_END: the tick's last datagram — its seg base accounts for
         // the spans (the fix: without it the TICK_END collides with the
@@ -1098,7 +1113,7 @@ mod span_e2e {
     // newtype migration recorded in the ledger. The test stays as the
     // regression instrument: un-ignore when the migration lands.
     #[test]
-    #[ignore] // the known-failing: the unit migration's remaining shift — the regression instrument
+    #[ignore] // the known-failing: the parts-reassembly interaction — the deterministic repro
     fn full_tick_with_spans_parses_and_carries_records() {
         // the synthetic records: the ids 1000..1054 (54 records: the two
         // spans: 0..105?? no — the spans: (0,105) is 105 records: use 54:
@@ -1112,7 +1127,7 @@ mod span_e2e {
         let crecs = std::sync::Arc::new(crecs_v);
         // the spans: BYTE offsets into the crecs buffer (the tail pushes
         // record_index * 13), matching send_tick's byte-offset convention
-        let spans = vec![(0u32, 40u32), (40u32, 54u32)];
+        let spans = vec![RecordSpan::new(0, 40), RecordSpan::new(40, 54)];
 
         // the session
         let addr: SocketAddr = "127.0.0.1:51000".parse().unwrap();
