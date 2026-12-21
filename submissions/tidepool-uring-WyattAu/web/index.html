@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0A1C2B">
 <title>Tidepool</title>
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#0A1C2B">
+  <link rel="icon" href="icon-192.png">
 <link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
@@ -93,5 +96,8 @@
 </div>
 
 <script type="module" src="app.js?v=9"></script>
+  <script>
+    if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  </script>
 </body>
 </html>

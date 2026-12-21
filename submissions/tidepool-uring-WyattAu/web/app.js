@@ -353,6 +353,10 @@ function handle(op, r) {
       if (id === me.id) {
         if (me.hp > 0 && hp < me.hp) {
           addFx({ kind: 'text', x: me.rx, y: me.ry, text: `-${me.hp - hp}` });
+          addShake(Math.min(9, 2.5 + (me.hp - hp) * 0.35));
+        } else if (hp > me.hp && performance.now() - lastRegenFx > 900) {
+          lastRegenFx = performance.now();
+          addFx({ kind: 'text', x: me.rx, y: me.ry, text: `+${hp - me.hp}`, color: '#7BE07B' });
         }
         me.hp = hp; renderVitals();
       } else { const e = ents.get(id); if (e) e.hp = hp; }
@@ -361,8 +365,8 @@ function handle(op, r) {
     case S.DEATH: {
       const id = r.u32(), killer = r.u32();
       const kn = (ents.get(killer) || {}).name || (killer === 0 ? 'the storm' : 'someone');
-      if (id === me.id) { me.dead = true; me.reviveAt = performance.now() + 5000; sys(`<b>${esc(me.name)}</b> was struck down by <b>${esc(kn)}</b>. The storm revives you in 5 s.`); renderVitals(); }
-      else { const e = ents.get(id); if (e) { e.dead = true; e.reviveAt = performance.now() + 5000; } sys(`<b>${(ents.get(id) || {}).name || 'A player'}</b> was struck down by <b>${esc(kn)}</b>.`); }
+      if (id === me.id) { me.dead = true; addShake(9); me.reviveAt = performance.now() + 5000; sys(`<b>${esc(me.name)}</b> was struck down by <b>${esc(kn)}</b>. The storm revives you in 5 s.`); renderVitals(); }
+      else { const e = ents.get(id); if (e) { e.dead = true; addShake(4); e.reviveAt = performance.now() + 5000; } sys(`<b>${(ents.get(id) || {}).name || 'A player'}</b> was struck down by <b>${esc(kn)}</b>.`); }
       break;
     }
     case S.HOTSPOT: {
@@ -1163,6 +1167,8 @@ function pill(text, x, y, bg, ink, weight = 700, size = 12) {
 
 // ------------------------------------------------------------ camera
 const cam = { x: 0, y: 0 };
+let shakeMag = 0, shakeT = 0, lastRegenFx = 0;
+function addShake(m) { if (m > shakeMag) { shakeMag = m; shakeT = performance.now(); } }
 function resize() {
   const st = $('#stage');
   const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -1912,7 +1918,7 @@ function drawFx(t) {
       ctx.globalAlpha = Math.min(1, (1 - p) * 2);
       ctx.font = `900 20px ${FONT}`; ctx.textAlign = 'center';
       ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(42,23,0,.55)';
-      ctx.strokeText(f.text, x, y - 30 - p * 40); ctx.fillStyle = '#FFC874'; ctx.fillText(f.text, x, y - 30 - p * 40);
+      ctx.strokeText(f.text, x, y - 30 - p * 40); ctx.fillStyle = f.color || '#FFC874'; ctx.fillText(f.text, x, y - 30 - p * 40);
       ctx.globalAlpha = 1;
     }
   }
@@ -2059,6 +2065,15 @@ function updateHint(t) {
   }
   if (wallet.cooler >= wallet.cap) return setHint(`Cooler full. Head to a fish house (${esc(TOWNS[ti.i])}, ${Math.round(ti.d)} m ${ti.north ? 'north' : 'south'})`);
   if ((me.state & 3) === 0 && wallet.boat === 0 && wallet.cents >= G.boats[1].price * 100) return setHint(`You can afford the ${esc(G.boats[1].model)}. Buy it at any fish house.`, 'good');
+  {
+    // the next-goal hint: the near-complete zone Fishdex
+    const z = myZone();
+    if (z >= 0) {
+      const missing = G.species.filter((s) => s.zone === z && !(wallet.dex & (1 << s.id)));
+      if (missing.length === 1) return setHint(`One more: the <b>${esc(missing[0].name)}</b> completes the ${esc(G.zones[z].name)} Fishdex`, 'good');
+      if (missing.length === 2) return setHint(`Two ${esc(G.zones[z].name)} species left: ${esc(missing[0].name)}, ${esc(missing[1].name)}`, 'good');
+    }
+  }
   if (dir[0] || dir[1]) return setHint('');
   return setHint(TOUCH ? 'Tap the water to cast' : `Point at the water and click or press ${kb('Space')} to cast`);
 }
@@ -2099,6 +2114,12 @@ function frame(t) {
   } else {
     cam.x = me.rx + Math.sin(t / 9000) * 40; cam.y = me.ry + Math.cos(t / 11000) * 30;
   }
+  // the camera shake: the offset lives one frame (the cam is re-set from the smoothed position)
+  if (shakeMag > 0.2) {
+    const decay = Math.exp(-((t - shakeT) / 1000) * 7);
+    cam.x += (Math.random() - 0.5) * 2 * shakeMag * decay;
+    cam.y += (Math.random() - 0.5) * 2 * shakeMag * decay;
+  } else if (shakeMag) shakeMag = 0;
   const y0 = cam.y - CH / 2 / zoom - 30, y1 = cam.y + CH / 2 / zoom + 30;
   drawWater(t, y0, y1);
   drawStructures(t, y0, y1);
