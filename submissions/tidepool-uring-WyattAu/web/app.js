@@ -50,6 +50,7 @@ let ws = null;
 let rx = new Uint8Array(0);
 const me = { id: 0, x: 0, y: 0, rx: 0, ry: 0, hx: 1, hy: 0, spd: 0, state: 0, layer: 0, name: '', tick: 0 };
 const ents = new Map();
+const combat = { lastUse: 0, useCd: 1000 };
 const wallet = { cents: 0, cooler: 0, cap: 6, boat: 0, vessel: 0, bought: [0, 0, 0], sinceEpic: [0, 0, 0], sinceLeg: [0, 0, 0], stats: [0, 0, 0, 0, 0, 0], dex: 0, box: null, seen: false };
 let frenzies = [];
 let density = new Uint8Array(1024);
@@ -349,7 +350,12 @@ function handle(op, r) {
     }
     case S.HEALTH: {
       const id = r.u32(), hp = r.u8();
-      if (id === me.id) { me.hp = hp; renderVitals(); } else { const e = ents.get(id); if (e) e.hp = hp; }
+      if (id === me.id) {
+        if (me.hp > 0 && hp < me.hp) {
+          addFx({ kind: 'text', x: me.rx, y: me.ry, text: `-${me.hp - hp}` });
+        }
+        me.hp = hp; renderVitals();
+      } else { const e = ents.get(id); if (e) e.hp = hp; }
       break;
     }
     case S.DEATH: {
@@ -900,7 +906,7 @@ window.addEventListener('keydown', (e) => {
     chatInput.focus(); e.preventDefault(); return;
   }
   if (e.key === 'Escape') { if (!picking && modalOpen()) hideModal(); return; }
-  if (k === 't' && !e.repeat && !modalOpen()) { send(new W(C.USE).u32(++useSeq)); return; }
+  if (k === 't' && !e.repeat && !modalOpen()) { combat.lastUse = performance.now(); send(new W(C.USE).u32(++useSeq)); return; }
   if (k === 'e' && !e.repeat && T.canLaunch(me.x, me.y)) { toggleBoat(); return; }
   if (k === 'e') { showTab('shop'); if (!townInfo().here) toast(`Walk up to a fish house to shop. ${TOWNS[townInfo().i]} is closest.`); return; }
   if (e.code === 'Space') {
@@ -2143,6 +2149,31 @@ function frame(t) {
   if (me.id) list.push(me);
   list.sort((a, b) => a.ry - b.ry);
   for (const e of list) drawAngler(e, e === me, t);
+  // the target indicator: the nearest enemy within the USE range
+  if (me.id && !me.dead) {
+    let nearest = null, nd = 625;
+    for (const e of ents.values()) {
+      if (e.dead || e.id === me.id) continue;
+      const dx = e.rx - me.rx, dy = e.ry - me.ry;
+      if (dx * dx + dy * dy < nd) { nd = dx * dx + dy * dy; nearest = e; }
+    }
+    if (nearest) {
+      ctx.strokeStyle = 'rgba(255,120,80,.5)'; ctx.lineWidth = 1.5;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.arc(sx(nearest.rx), sy(nearest.ry), 14 * zoom, 0, TAU); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+  // the USE cooldown ring
+  if (me.id && combat.lastUse > 0) {
+    const elapsed = performance.now() - combat.lastUse;
+    if (elapsed < combat.useCd) {
+      ctx.strokeStyle = 'rgba(255,200,100,.6)'; ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(sx(me.rx), sy(me.ry), 18 * zoom, -Math.PI / 2, -Math.PI / 2 + (1 - elapsed / combat.useCd) * TAU);
+      ctx.stroke();
+    }
+  }
   drawFx(t);
   drawFrenzies(t, true);
   drawStorm(t);
