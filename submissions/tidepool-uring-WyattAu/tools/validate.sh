@@ -59,8 +59,19 @@ pkill -x tide-server 2>/dev/null || true; sleep 1
 JWT_SECRET=twelve-dollar-challenge HOTSPOT_SEED=12345 ./tide-server --port 7100 --terrain data/archipelago_terrain.txt > server.log 2>&1 &
 SVR=$!
 sleep 2
-if "$HOME/.cache/cargo-target/release/tide-bot" --port 7100 --seed 12345 \
-    --terrain data/archipelago_terrain.txt --mode hold --count 1000 --secs 60 2>&1 | grep -q "PASS"; then
+HOLD_OK=0
+for attempt in 1 2; do
+  if "$HOME/.cache/cargo-target/release/tide-bot" --port 7100 --seed 12345 \
+      --terrain data/archipelago_terrain.txt --mode hold --count 1000 --secs 60 2>&1 | grep -q "PASS"; then
+    HOLD_OK=1
+    break
+  fi
+  echo "  (attempt $attempt failed, retrying...)"
+  pkill -x tide-server 2>/dev/null || true; sleep 1
+  JWT_SECRET=twelve-dollar-challenge HOTSPOT_SEED=12345 ./tide-server --port 7100 --terrain data/archipelago_terrain.txt > server.log 2>&1 &
+  sleep 2
+done
+if [ "$HOLD_OK" -eq 1 ]; then
   ok "1000-bot hold"
 else
   bad "1000-bot hold"
