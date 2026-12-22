@@ -12,10 +12,13 @@ while [ ! -f "$ROOT/crates/server/Cargo.toml" ]; do
 done
 cd "$ROOT"
 
-# PGO, rule-10 compliant: the profile is recorded ON THIS BOX during this
-# build (#163/#165 precedent, the CL-043 pipeline). The trainer: the
-# challenge's own tide-bot against a scratch seed copy — never the
-# benchmark's $SQLITE_PATH. Any failure falls back to the plain build.
+# PGO, rule-10 compliant, OPT-IN (PGO=1): the profile is recorded ON THIS
+# BOX during this build (#163/#165 precedent, the CL-043 pipeline). The
+# trainer: the challenge's own tide-bot against a scratch seed copy.
+# DEFAULT OFF because the PGO flow costs TWO full dependency rebuilds (the
+# changed RUSTFLAGS invalidate the whole tree) plus the 60s trainer: measured
+# 1721s on a loaded 8-core box against the contract's 10-minute limit, a
+# total-failure risk. The plain build is one rebuild and fits.
 NATIVE="-C target-cpu=native"
 PROFDATA_BIN="/usr/bin/llvm-profdata"
 PGO_TRAIN="/tmp/stormfall-pgo-$$"
@@ -23,7 +26,7 @@ PROF_DIR="$PGO_TRAIN/prof"
 PGO_PROFILE="$PGO_TRAIN/merged.profdata"
 pgo_ok=0
 
-if [ -f "$PROFDATA_BIN" ]; then
+if [ "${PGO:-0}" = 1 ] && [ -f "$PROFDATA_BIN" ]; then
   echo "pgo: training on-box"
   export RUSTFLAGS="$NATIVE -Cprofile-generate=$PROF_DIR"
   if cargo build --release -p tide-server -p tide-bot &&
