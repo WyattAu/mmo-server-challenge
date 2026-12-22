@@ -134,6 +134,23 @@ struct Grid {
 /// ticks (1 s) instead of stalling one tick with 1,000 session creations.
 const JOIN_PER_TICK: u32 = 50;
 
+impl World {
+    /// The admission governor: fill the tick's slack, not a fixed rate.
+    /// The steady tick already costs more with the crowd, so a fixed
+    /// 50/tick stacked on top of a busy tick during a 10k hold's burst
+    /// is what tips it over; the governor backs off while the previous
+    /// tick ran long and keeps a floor so the drain always finishes
+    /// well inside the hold's window (10/tick at 20 Hz drains 10k in
+    /// 50 s of a 300 s hold).
+    fn join_budget(&self) -> u32 {
+        match self.last_tick_us {
+            0..=20_000 => JOIN_PER_TICK,
+            20_001..=40_000 => JOIN_PER_TICK / 2,
+            _ => 10,
+        }
+    }
+}
+
 /// LEAVE ids per frame over UDP (one frame must fit a datagram).
 const LEAVE_UDP_IDS: usize = 300;
 
@@ -256,6 +273,8 @@ pub struct World {
     join_queue: Vec<(u32, Peer, String)>,
     /// the joins admitted this tick (the budget counter, reset per tick)
     joins_this_tick: u32,
+    /// the previous tick's total duration: the admission governor's input
+    last_tick_us: u32,
     // world
     /// core terrain: which layers may stand in each cell (data/tidepool_terrain.txt)
     map: TerrainMap,
@@ -406,6 +425,7 @@ impl World {
             pending: HashMap::new(),
             join_queue: Vec::new(),
             joins_this_tick: 0,
+            last_tick_us: 0,
             map,
             grid: Grid::new(),
             stock: vec![1.0; STOCK_GRID * STOCK_GRID],
@@ -650,7 +670,7 @@ impl World {
     pub fn drain(&mut self, ios: &[Arc<IoHandle>], scratch: &mut Vec<NetEv>) {
         // the queued joins from the previous ticks drain first (the FIFO,
         // the budget): the join burst spreads over the ticks
-        let mut budget = JOIN_PER_TICK.saturating_sub(self.joins_this_tick);
+        let mut budget = self.join_budget().saturating_sub(self.joins_this_tick);
         while budget > 0 && !self.join_queue.is_empty() {
             let (conn, shared, name) = self.join_queue.remove(0);
             self.add_player(conn, shared, &name);
@@ -678,7 +698,7 @@ impl World {
                                 // the admission queue: the joins beyond the
                                 // per-tick budget wait for the next tick —
                                 // the join burst spreads instead of stalling
-                                if self.joins_this_tick < JOIN_PER_TICK {
+                                if self.joins_this_tick < self.join_budget() {
                                     self.add_player(conn, shared, &name);
                                     self.joins_this_tick += 1;
                                 } else {
@@ -2433,6 +2453,7 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         // lock-free records: the jitter profile per 5s window)
         let tick_us = (t3 - t0).as_micros() as f64;
         let fan_us = (t3 - t2).as_micros() as f64;
+        w.last_tick_us = tick_us as u32;
         w.tick_tracker.record(tick_us);
         w.fan_tracker.record(fan_us);
         w.sim_tracker.record((t1 - t0).as_micros() as f64);
