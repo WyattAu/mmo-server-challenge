@@ -199,6 +199,23 @@ struct Board {
     grid: Grid,
     bcast: std::sync::Arc<Vec<u8>>,
     shared: std::sync::Arc<Vec<RowBlocks>>,
+    // the read-set snapshot (the copies: the long-lived workers cannot
+    // borrow &World across the tick, so the board owns what the fan-out
+    // reads; ~210KB at 10k, ~20-30us of memcpy, measured in the KPI)
+    alive: Vec<bool>,
+    ids: Vec<u32>,
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+    states: Vec<u8>,
+    layers: Vec<u8>,
+    move_seq: Vec<u32>,
+    bob: Vec<(i8, i8)>,
+    chats: Vec<String>,
+    chat_idx: Vec<u32>,
+    joins: Vec<u32>,
+    /// the pre-built INFO frames per slot (the directory: built at the
+    /// join, COW via Arc::make_mut at add_player)
+    info: std::sync::Arc<Vec<Option<std::sync::Arc<Vec<u8>>>>>,
 }
 
 pub struct World {
@@ -227,6 +244,9 @@ pub struct World {
     /// slot -> the crecs position (the cell-ordered index); the fanout's
     /// range copies address the crecs through it
     cinv_scratch: Vec<u32>,
+    /// the INFO directory: the pre-built frames per slot (the COW; the
+    /// fan-out copies bytes instead of formatting the names)
+    info_dir: std::sync::Arc<Vec<Option<std::sync::Arc<Vec<u8>>>>>,
     /// the double-buffered published boards: the current (the fan-out
     /// reads it) and the spare (the sim fills it)
     board: [Option<std::sync::Arc<Board>>; 2],
@@ -359,10 +379,8 @@ struct FanCtx<'a> {
     states: &'a [u8],
     layers: &'a [u8],
     move_seq: &'a [u32],
-    names: &'a [String],
     chat_idx: &'a [u32],
     chats: &'a [String],
-    recs: &'a [[u8; STATE_RECORD]],
     crecs: &'a std::sync::Arc<Vec<[u8; STATE_RECORD]>>,
     cinv: &'a [u32],
     bob: &'a [(i8, i8)],
@@ -370,6 +388,8 @@ struct FanCtx<'a> {
     bcast: &'a Arc<Vec<u8>>,
     /// Stormfall: the row-run STATE payloads, indexed by grid row
     shared: &'a [RowBlocks],
+    /// the pre-built INFO frames (the directory)
+    info: &'a [Option<std::sync::Arc<Vec<u8>>>],
     shared_cells: bool,
     /// the STORMFALL_ABLATION=scan gate, read once (not per view per tick)
     ablation_scan: bool,
@@ -404,6 +424,7 @@ impl World {
             layers: Vec::new(),
             crecs_scratch: Vec::new(),
             cinv_scratch: Vec::new(),
+            info_dir: std::sync::Arc::new(Vec::new()),
             drops: Vec::new(),
             warn_victims: Vec::new(),
             tick_allocs: 0,
@@ -557,6 +578,20 @@ impl World {
         });
         self.conn_slot.insert(conn, slot);
         self.online += 1;
+        // the directory: the pre-built INFO frame (the COW — the shared
+        // board clones are replaced here when the Arc is shared)
+        {
+            let id = self.ids[slot];
+            let mut f = Vec::with_capacity(16 + self.names[slot].len());
+            let a = begin(&mut f, S_INFO);
+            f.u32(id).str(&self.names[slot]);
+            end(&mut f, a);
+            let dir = std::sync::Arc::make_mut(&mut self.info_dir);
+            if dir.len() <= slot {
+                dir.resize(slot + 1, None);
+            }
+            dir[slot] = Some(std::sync::Arc::new(f));
+        }
         let ev = &mut self.views[slot].events;
         let a = begin(ev, S_WELCOME);
         ev.u32(id).u32(self.tick).f32(x as f32).f32(y as f32).str(&self.names[slot]);
@@ -1823,6 +1858,7 @@ impl World {
         // the tick's broadcast bytes, shared by every connection without copying
         let bcast = Arc::new(std::mem::take(&mut self.bcast_scratch));
         let bchunks = if self.udp { crate::udp::chunk_broadcast(&bcast) } else { Vec::new() };
+        let joins = std::mem::take(&mut self.joins);
         // THE PUBLISH: the tick's snapshot becomes the Board (the double
         // buffer: the spare slot is filled, the cur flips). The buffers
         // come back through the reclaim when the readers drop.
@@ -1833,29 +1869,39 @@ impl World {
             grid: std::mem::replace(&mut self.grid_scratch, Grid::new()),
             bcast: bcast.clone(),
             shared: Arc::new(std::mem::take(&mut self.shared_scratch)),
+            alive: self.alive.clone(),
+            ids: self.ids.clone(),
+            xs: self.xs.clone(),
+            ys: self.ys.clone(),
+            states: self.states.clone(),
+            layers: self.layers.clone(),
+            move_seq: self.move_seq.clone(),
+            bob: self.bob.clone(),
+            chats: self.chats.clone(),
+            chat_idx: self.chat_idx.clone(),
+            joins,
+            info: Arc::clone(&self.info_dir),
         });
         self.board[self.board_cur ^ 1] = Some(board.clone());
         self.board_cur ^= 1;
-        let joins = std::mem::take(&mut self.joins);
         let ctx = FanCtx {
             tick: self.tick,
-            alive: &self.alive,
-            ids: &self.ids,
-            xs: &self.xs,
-            ys: &self.ys,
-            states: &self.states,
-            layers: &self.layers,
-            move_seq: &self.move_seq,
-            names: &self.names,
-            chat_idx: &self.chat_idx,
-            chats: &self.chats,
-            recs: &self.recs,
+            alive: &board.alive,
+            ids: &board.ids,
+            xs: &board.xs,
+            ys: &board.ys,
+            states: &board.states,
+            layers: &board.layers,
+            move_seq: &board.move_seq,
+            chat_idx: &board.chat_idx,
+            chats: &board.chats,
             crecs: &board.crecs,
             cinv: &board.cinv,
-            bob: &self.bob,
+            bob: &board.bob,
             grid: &board.grid,
             bcast: &bcast,
             shared: &board.shared,
+            info: &board.info,
             shared_cells: self.shared_cells,
             ablation_scan: self.ablation_scan,
             joins: &self.joins,
@@ -2247,9 +2293,10 @@ fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
     let out = &mut view.out;
     for &q in &tl.enters {
         let q = q as usize;
-        let a = begin(out, S_INFO);
-        out.u32(c.ids[q]).str(&c.names[q]);
-        end(out, a);
+        // the pre-built INFO frame: complete (the len patched at the join)
+        if let Some(fr) = &c.info[q] {
+            out.extend_from_slice(fr);
+        }
     }
     {
         // Stormfall: the zero-copy STATE spans — the sends' crecs runs
