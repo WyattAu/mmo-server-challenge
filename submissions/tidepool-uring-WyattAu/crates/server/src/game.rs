@@ -13,7 +13,7 @@ use crate::net::{IoHandle, NetEv, NetStats, Peer};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tide::data::{game, NUM_STATS, STAT_BITE, STAT_LINE, STAT_LUCK, STAT_MARKET, STAT_REEL, STAT_ROD};
@@ -262,6 +262,10 @@ pub struct World {
     info_dir: std::sync::Arc<Vec<Option<std::sync::Arc<Vec<u8>>>>>,
     /// the sim's reliable injections this tick: (conn, bytes)
     delivers: Vec<(u32, Vec<u8>)>,
+    /// the encode's phase timers (the report reads them per window)
+    enc_count: AtomicU64,
+    enc_scatter: AtomicU64,
+    enc_world: AtomicU64,
     /// conn -> slot (the COW: the workers read it through the board)
     conn_slot_pub: std::sync::Arc<Vec<u32>>,
     /// the double-buffered published boards: the current (the fan-out
@@ -474,6 +478,9 @@ impl World {
             cinv_scratch: Vec::new(),
             info_dir: std::sync::Arc::new(Vec::new()),
             delivers: Vec::new(),
+            enc_count: AtomicU64::new(0),
+            enc_scatter: AtomicU64::new(0),
+            enc_world: AtomicU64::new(0),
             conn_slot_pub: std::sync::Arc::new(Vec::new()),
             drops: Vec::new(),
             warn_victims: Vec::new(),
@@ -1716,6 +1723,7 @@ impl World {
         // minimap
         if self.world_dirty || tick % g.world.density_every_ticks == 0 {
             self.world_dirty = false;
+            let enc_tw = Instant::now();
             let mut dens = [0u8; DENSITY * DENSITY];
             let cs = WORLD / DENSITY as f32;
             for slot in 0..self.alive.len() {
@@ -1745,6 +1753,7 @@ impl World {
             end(b, a);
             self.last_world.clear();
             self.last_world.extend_from_slice(&b[a..]);
+            self.enc_world.fetch_add((Instant::now() - enc_tw).as_micros() as u64, Ordering::Relaxed);
         }
     }
 
@@ -1762,6 +1771,7 @@ impl World {
         // ordered arrays from the workers' own ranges. O(n) with no
         // comparisons, vs the O(n log n) key sort this replaces.
         let gr = &mut self.grid_scratch;
+        let enc_t0 = Instant::now();
         let (xs, ys, alive, dead) = (&self.xs, &self.ys, &self.alive, &self.dead);
         if gr.slot_cell.len() < n {
             gr.slot_cell.resize(n, u32::MAX);
@@ -1806,6 +1816,8 @@ impl World {
                 }
             });
         }
+        self.enc_count.fetch_add((Instant::now() - enc_t0).as_micros() as u64, Ordering::Relaxed);
+        let enc_t1 = Instant::now();
         // Step 3: the prefix over the occupied cells only
         let (wcounts, wdirty) = (&gr.wcounts, &gr.wdirty);
         let nalive = wcounts.iter().map(|c| c.iter().sum::<u32>()).sum::<u32>() as usize;
@@ -1887,6 +1899,7 @@ impl World {
             // the filled Vec returns to the scratch: the publish (in the
             // fanout) takes it into the Board
             self.crecs_scratch = std::mem::take(&mut crecs_v);
+            self.enc_scatter.fetch_add((Instant::now() - enc_t1).as_micros() as u64, Ordering::Relaxed);
         }
         #[inline]
         fn start_read(start: &[u32], c: usize) -> u32 {
@@ -2642,8 +2655,11 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
             let secs = last_report.elapsed().as_secs_f64();
             let wfb = stats.fan_build_us.swap(0, Ordering::Relaxed) / (n.max(1) as u64);
             let wfs = stats.fan_send_us.swap(0, Ordering::Relaxed) / (n.max(1) as u64);
+            let ec = w.enc_count.swap(0, Ordering::Relaxed) / (n.max(1) as u64);
+            let es = w.enc_scatter.swap(0, Ordering::Relaxed) / (n.max(1) as u64);
+            let ew = w.enc_world.swap(0, Ordering::Relaxed) / (n.max(1) as u64);
             eprintln!(
-                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | workers build/send {}us/{}us | tick p50/p99/p999 {}us/{}us/{}us | phases p50/p99 sim {}us/{}us grid {}us/{}us fan {}us/{}us | fan prep {}us flush {}us | live {}B allocs {} | conns +{} -{} slow-kicks {} udp-tx-drops {}",
+                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | workers build/send {}us/{}us | enc c/s/w {}us/{}us/{}us | tick p50/p99/p999 {}us/{}us/{}us | phases p50/p99 sim {}us/{}us grid {}us/{}us fan {}us/{}us | fan prep {}us flush {}us | live {}B allocs {} | conns +{} -{} slow-kicks {} udp-tx-drops {}",
                 w.tick,
                 w.online,
                 (prof.sim / n).as_secs_f64() * 1e3,
@@ -2657,6 +2673,9 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
                 prof.send_us / prof.ticks.max(1),
                 wfb,
                 wfs,
+                ec,
+                es,
+                ew,
                 w.tick_tracker.p50().unwrap_or(0.0),
                 w.tick_tracker.p99().unwrap_or(0.0),
                 w.tick_tracker.p999().unwrap_or(0.0),

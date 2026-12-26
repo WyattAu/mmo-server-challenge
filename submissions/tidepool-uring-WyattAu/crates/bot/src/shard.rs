@@ -66,6 +66,9 @@ pub struct ShardCfg {
     pub nav: Arc<Nav>,
     /// every player id currently held by a bot, across all shards (ids must be unique server-wide)
     pub ids: Arc<Mutex<std::collections::HashSet<u32>>>,
+    /// the differential harness: the per-tick STATE record hashes appended
+    /// to this file (the two servers, the same seed -> the identical files)
+    pub rec_out: Option<Arc<Mutex<std::io::BufWriter<std::fs::File>>>>,
 }
 
 /// A bot's connection: a TCP stream, or a UDP socket plus the client side of
@@ -282,6 +285,8 @@ struct Shard {
     rec_counter: u32,
     connect_queue: VecDeque<Instant>,
     last_pop: Instant,
+    /// the differential harness: the per-tick record hash writer
+    rec_out: Option<Arc<Mutex<std::io::BufWriter<std::fs::File>>>>,
     /// hotspot period whose crowd we last sampled
     chase_sampled: u64,
 }
@@ -290,6 +295,7 @@ pub fn run(cfg: ShardCfg) {
     let rng = SplitMix64(cfg.bot_seed ^ (cfg.id as u64).wrapping_mul(0x1234_5678_9ABC_DEF1));
     let path = HotspotPath::new(cfg.seed, &cfg.nav.map);
     let first = (path.x as f32, path.y as f32);
+    let rec_out = cfg.rec_out.clone();
     let mut sh = Shard {
         t0: Instant::now(),
         poll: Poll::new().expect("poll"),
@@ -306,6 +312,7 @@ pub fn run(cfg: ShardCfg) {
         rec_counter: 0,
         connect_queue: VecDeque::new(),
         last_pop: Instant::now(),
+        rec_out,
         chase_sampled: u64::MAX,
         cfg,
     };
@@ -783,6 +790,18 @@ impl Shard {
                         n as usize * STATE_RECORD,
                         rest.len()
                     ));
+                }
+                // the differential harness: the per-tick record hash (the
+                // records' bytes, order-stable: the server's cell order)
+                if let Some(w) = &self.rec_out {
+                    use std::io::Write as _;
+                    let mut h: u64 = 0xcbf29ce484222325;
+                    for byte in rest {
+                        h ^= *byte as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    let mut w = w.lock().unwrap();
+                    let _ = writeln!(w, "{} {} {} {}", self.cfg.id, tick, n, h);
                 }
                 let b = self.bots[slot].as_ref().unwrap();
                 // a record only counts if it arrives before its tick is closed

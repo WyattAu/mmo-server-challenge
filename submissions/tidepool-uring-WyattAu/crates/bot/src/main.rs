@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 /// Every flag tide-bot takes. Anything else on the command line is an error,
 /// so a typo can't silently fall back to a default and start the wrong run.
 const FLAGS: &[&str] = &[
-    "--host", "--port", "--ports", "--seed", "--threads", "--mode", "--start", "--step", "--step-secs", "--window", "--max",
+    "--host", "--port", "--ports", "--seed", "--threads", "--mode", "--start", "--step", "--step-secs", "--window", "--max", "--rec",
     "--half", "--count", "--secs", "--churn", "--warmup", "--out", "--transport", "--bot-seed", "--terrain",
 ];
 
@@ -377,12 +377,23 @@ fn main() {
     let per_shard_rate = |n: usize| (n / threads / (step_secs as usize / 2).max(1)).max(25);
     let rate = if instant { (count / threads / 20).max(25) } else { per_shard_rate(step.max(start)) };
     for i in 0..threads {
+        let rec_file = arg("--rec", String::new());
+        let rec_file = if rec_file.is_empty() { None } else { Some(rec_file) };
         let target = Arc::new(AtomicUsize::new(0));
         let out = Arc::new(Mutex::new(M::default()));
         let beat = Arc::new(AtomicU64::new(0));
         targets.push(target.clone());
         outs.push(out.clone());
         beats.push(beat.clone());
+        let rec_path = rec_file.as_ref().map(|p| {
+            let stem = p.rsplit_once('.').map(|(a, b)| a.to_string()).unwrap_or_else(|| p.clone());
+            format!("{}-shard{}.{}", stem, i, p.rsplit_once('.').map(|(_, b)| b.to_string()).unwrap_or_else(|| "log".to_string()))
+        });
+        let rec_out = rec_path.map(|p| {
+            Arc::new(Mutex::new(std::io::BufWriter::new(
+                std::fs::OpenOptions::new().create(true).append(true).open(p).expect("rec file"),
+            )))
+        });
         let cfg = shard::ShardCfg {
             id: i,
             addrs: addrs.clone(),
@@ -397,6 +408,7 @@ fn main() {
             udp,
             nav: nav.clone(),
             ids: ids.clone(),
+            rec_out,
         };
         joins.push(std::thread::Builder::new().name(format!("shard-{i}")).spawn(move || shard::run(cfg)).unwrap());
     }
