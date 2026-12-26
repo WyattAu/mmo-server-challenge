@@ -214,6 +214,9 @@ struct Local {
     last_rx: Instant,
     msgs: u32,
     bytes: usize,
+    /// this client's fan-out state: the vis caches + the per-tick buffers
+    /// (worker-owned: no other thread touches it)
+    view: crate::game::View,
 }
 
 struct IoThread {
@@ -283,10 +286,13 @@ impl IoThread {
         loop {
             let _ = poll.poll(&mut events, Some(Duration::from_millis(20)));
             if self.h.take_flush() {
-                // a new tick: new rate-limit window
+                // a new tick: new rate-limit window + the published board
                 for l in self.sessions.values_mut() {
                     l.msgs = 0;
                     l.bytes = 0;
+                }
+                if let Some(board) = self.h.take_board() {
+                    self.fan_out(&board);
                 }
             }
             for event in events.iter() {
@@ -337,6 +343,56 @@ impl IoThread {
                 self.h.inbox.lock().unwrap().append(&mut self.inbox);
             }
         }
+    }
+
+    /// The worker's fan-out: build_view + send_tick for every client on
+    /// this worker's sockets, from the published board alone (no World
+    /// borrows; the vis caches and the buffers are worker-owned). The
+    /// times land in the NetStats fan counters.
+    fn fan_out(&mut self, board: &std::sync::Arc<crate::game::Board>) {
+        let ctx = board.ctx();
+        let mut build_us = 0u64;
+        for l in self.sessions.values_mut() {
+            let cu = l.conn as usize;
+            let slot = match board.conn_slot.get(cu) {
+                Some(&s) if (s as usize) < board.alive.len() => s as usize,
+                _ => continue, // the handshake-only connection
+            };
+            if !board.alive[slot] {
+                continue;
+            }
+            // the sim's injections for this client (the WELCOME etc.)
+            for (c, bytes) in &board.delivers {
+                if *c == l.conn {
+                    l.view.events.extend_from_slice(bytes);
+                }
+            }
+            let tb = Instant::now();
+            crate::game::TL.with(|tl| {
+                crate::game::build_view(slot, &mut l.view, &ctx, &mut tl.borrow_mut())
+            });
+            build_us += (Instant::now() - tb).as_micros() as u64;
+            if ctx.ablation_scan {
+                l.view.events.clear();
+                l.view.out.clear();
+                l.view.unrel.clear();
+                l.view.shared.clear();
+                l.view.spans.clear();
+                continue;
+            }
+            let ts = Instant::now();
+            crate::udp::send_tick(&l.s, &l.view.events, &board.bchunks, &l.view.shared, &l.view.spans, &board.crecs, &l.view.out, &l.view.unrel, ctx.tick, &self.stats);
+            l.view.events.clear();
+            l.view.out.clear();
+            l.view.unrel.clear();
+            l.view.shared.clear();
+            l.view.spans.clear();
+            self.stats.fan_send_us.fetch_add((ts.elapsed()).as_micros() as u64, Ordering::Relaxed);
+        }
+        self.stats.fan_build_us.fetch_add(build_us, Ordering::Relaxed);
+        // the partial batch flush (the sender threads get what the BATCH
+        // threshold didn't push)
+        TX.with(|tx| tx.borrow_mut().flush_all(&self.stats));
     }
 
     fn close(&mut self, addr: SocketAddr, say_bye: bool) {
@@ -392,7 +448,7 @@ impl IoThread {
                     kill: AtomicBool::new(false),
                     st: Mutex::new(SessState { next_seq: 1, recv_next: 1, ..Default::default() }),
                 });
-                self.sessions.insert(addr, Local { s: s.clone(), conn, nonce, last_rx: Instant::now(), msgs: 0, bytes: 0 });
+                self.sessions.insert(addr, Local { s: s.clone(), conn, nonce, last_rx: Instant::now(), msgs: 0, bytes: 0, view: crate::game::View::default() });
                 self.stats.accepted.fetch_add(1, Ordering::Relaxed);
                 self.inbox.push(NetEv::Open { conn, shared: Peer::Udp(s) });
                 let mut r = vec![K_ACCEPT];

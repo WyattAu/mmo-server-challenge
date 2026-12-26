@@ -96,21 +96,21 @@ struct Player {
 }
 
 #[derive(Default)]
-struct View {
-    vis: Vec<(u32, u32)>, // (slot, id) the cached visible set (the last survey's)
-    vis_new: Vec<(u32, u32)>,
+pub(crate) struct View {
+    pub(crate) vis: Vec<(u32, u32)>, // (slot, id) the cached visible set (the last survey's)
+    pub(crate) vis_new: Vec<(u32, u32)>,
     /// the tick of the last full survey — the stamps' validity reference
-    last_survey: u32,
-    out: Vec<u8>,
-    unrel: Vec<u8>,  // UDP only: STATE + TICK_END, sent unreliably
-    events: Vec<u8>, // self events produced during the sim phase
+    pub(crate) last_survey: u32,
+    pub(crate) out: Vec<u8>,
+    pub(crate) unrel: Vec<u8>,  // UDP only: STATE + TICK_END, sent unreliably
+    pub(crate) events: Vec<u8>, // self events produced during the sim phase
     /// Stormfall: this tick's shared row-run blocks — (Arc, byte start,
     /// byte end) handed to send_tick; the sendmmsg iovec points INTO the
     /// Arc at the viewer's contiguous span (no copy)
-    shared: Vec<(Arc<Vec<u8>>, u32, u32)>,
+    pub(crate) shared: Vec<(Arc<Vec<u8>>, u32, u32)>,
     /// Stormfall: the zero-copy STATE spans — the record-index ranges
     /// into the crecs Arc; each is one datagram's payload
-    spans: Vec<crate::udp::RecordSpan>,
+    pub(crate) spans: Vec<crate::udp::RecordSpan>,
 }
 
 struct Grid {
@@ -192,30 +192,43 @@ struct ZoneFrenzy {
 /// workers. Double-buffered in the World: the sim fills the spare while
 /// the readers hold the current; the buffers return to the scratch via
 /// the reclaim when the last reader drops.
-struct Board {
-    tick: u32,
-    crecs: std::sync::Arc<Vec<[u8; STATE_RECORD]>>,
-    cinv: std::sync::Arc<Vec<u32>>,
-    grid: Grid,
-    bcast: std::sync::Arc<Vec<u8>>,
-    shared: std::sync::Arc<Vec<RowBlocks>>,
+pub(crate) struct Board {
+    pub(crate) tick: u32,
+    pub(crate) crecs: std::sync::Arc<Vec<[u8; STATE_RECORD]>>,
+    pub(crate) cinv: std::sync::Arc<Vec<u32>>,
+    pub(crate) grid: Grid,
+    pub(crate) bcast: std::sync::Arc<Vec<u8>>,
+    pub(crate) shared: std::sync::Arc<Vec<RowBlocks>>,
     // the read-set snapshot (the copies: the long-lived workers cannot
     // borrow &World across the tick, so the board owns what the fan-out
     // reads; ~210KB at 10k, ~20-30us of memcpy, measured in the KPI)
-    alive: Vec<bool>,
-    ids: Vec<u32>,
-    xs: Vec<f32>,
-    ys: Vec<f32>,
-    states: Vec<u8>,
-    layers: Vec<u8>,
-    move_seq: Vec<u32>,
-    bob: Vec<(i8, i8)>,
-    chats: Vec<String>,
-    chat_idx: Vec<u32>,
-    joins: Vec<u32>,
+    pub(crate) alive: Vec<bool>,
+    pub(crate) ids: Vec<u32>,
+    pub(crate) xs: Vec<f32>,
+    pub(crate) ys: Vec<f32>,
+    pub(crate) states: Vec<u8>,
+    pub(crate) layers: Vec<u8>,
+    pub(crate) move_seq: Vec<u32>,
+    pub(crate) bob: Vec<(i8, i8)>,
+    pub(crate) chats: Vec<String>,
+    pub(crate) chat_idx: Vec<u32>,
+    pub(crate) joins: Vec<u32>,
     /// the pre-built INFO frames per slot (the directory: built at the
     /// join, COW via Arc::make_mut at add_player)
-    info: std::sync::Arc<Vec<Option<std::sync::Arc<Vec<u8>>>>>,
+    pub(crate) info: std::sync::Arc<Vec<Option<std::sync::Arc<Vec<u8>>>>>,
+    /// conn -> slot (the COW: replaced only when the roster changes)
+    pub(crate) conn_slot: std::sync::Arc<Vec<u32>>,
+    /// the sim's reliable injections this tick: (conn, bytes) — the
+    /// WELCOME/HOTSPOT/WALLET frames the owning worker prepends
+    pub(crate) delivers: Vec<(u32, Vec<u8>)>,
+    /// the broadcast chunks (computed once at the publish; the workers
+    /// pass them to send_tick's reliable lane)
+    pub(crate) bchunks: std::sync::Arc<Vec<std::sync::Arc<Vec<u8>>>>,
+    /// the fan-out config (the static flags, copied at the publish)
+    pub(crate) shared_cells: bool,
+    pub(crate) ablation_scan: bool,
+    pub(crate) spans_mode: bool,
+    pub(crate) udp: bool,
 }
 
 pub struct World {
@@ -247,6 +260,10 @@ pub struct World {
     /// the INFO directory: the pre-built frames per slot (the COW; the
     /// fan-out copies bytes instead of formatting the names)
     info_dir: std::sync::Arc<Vec<Option<std::sync::Arc<Vec<u8>>>>>,
+    /// the sim's reliable injections this tick: (conn, bytes)
+    delivers: Vec<(u32, Vec<u8>)>,
+    /// conn -> slot (the COW: the workers read it through the board)
+    conn_slot_pub: std::sync::Arc<Vec<u32>>,
     /// the double-buffered published boards: the current (the fan-out
     /// reads it) and the spare (the sim fills it)
     board: [Option<std::sync::Arc<Board>>; 2],
@@ -335,11 +352,11 @@ pub struct World {
 }
 
 thread_local! {
-    static TL: RefCell<Tl> = RefCell::new(Tl::default());
+    pub(crate) static TL: RefCell<Tl> = RefCell::new(Tl::default());
 }
 
 #[derive(Default)]
-struct Tl {
+pub(crate) struct Tl {
     // per slot: (survey_tick << 32) | player id — a slot is "seen" while
     // the tick is at most 4 past the survey tick and the id matches
     stamp: Vec<u64>,
@@ -370,34 +387,65 @@ struct RowBlocks {
 
 const ROW_ARC_MAX: usize = 1379; // DGRAM_MAX - 21B DATA header
 
-struct FanCtx<'a> {
-    tick: u32,
-    alive: &'a [bool],
-    ids: &'a [u32],
-    xs: &'a [f32],
-    ys: &'a [f32],
-    states: &'a [u8],
-    layers: &'a [u8],
-    move_seq: &'a [u32],
-    chat_idx: &'a [u32],
-    chats: &'a [String],
-    crecs: &'a std::sync::Arc<Vec<[u8; STATE_RECORD]>>,
-    cinv: &'a [u32],
-    bob: &'a [(i8, i8)],
-    grid: &'a Grid,
-    bcast: &'a Arc<Vec<u8>>,
+pub(crate) struct FanCtx<'a> {
+    pub(crate) tick: u32,
+    pub(crate) alive: &'a [bool],
+    pub(crate) ids: &'a [u32],
+    pub(crate) xs: &'a [f32],
+    pub(crate) ys: &'a [f32],
+    pub(crate) states: &'a [u8],
+    pub(crate) layers: &'a [u8],
+    pub(crate) move_seq: &'a [u32],
+    pub(crate) chat_idx: &'a [u32],
+    pub(crate) chats: &'a [String],
+    pub(crate) crecs: &'a std::sync::Arc<Vec<[u8; STATE_RECORD]>>,
+    pub(crate) cinv: &'a [u32],
+    pub(crate) bob: &'a [(i8, i8)],
+    pub(crate) grid: &'a Grid,
+    pub(crate) bcast: &'a Arc<Vec<u8>>,
     /// Stormfall: the row-run STATE payloads, indexed by grid row
-    shared: &'a [RowBlocks],
+    pub(crate) shared: &'a [RowBlocks],
     /// the pre-built INFO frames (the directory)
-    info: &'a [Option<std::sync::Arc<Vec<u8>>>],
-    shared_cells: bool,
+    pub(crate) info: &'a [Option<std::sync::Arc<Vec<u8>>>],
+    pub(crate) shared_cells: bool,
     /// the STORMFALL_ABLATION=scan gate, read once (not per view per tick)
-    ablation_scan: bool,
+    pub(crate) ablation_scan: bool,
     /// the slots that joined this tick (the nearby path's fresh spawns)
-    joins: &'a [u32],
+    pub(crate) joins: &'a [u32],
     /// the zero-copy STATE span mode
-    spans_mode: bool,
-    udp: bool,
+    pub(crate) spans_mode: bool,
+    pub(crate) udp: bool,
+}
+
+impl Board {
+    /// The fan-out context from the published board alone: no World
+    /// borrows (the worker's entry point).
+    pub(crate) fn ctx(&self) -> FanCtx<'_> {
+        FanCtx {
+            tick: self.tick,
+            alive: &self.alive,
+            ids: &self.ids,
+            xs: &self.xs,
+            ys: &self.ys,
+            states: &self.states,
+            layers: &self.layers,
+            move_seq: &self.move_seq,
+            chat_idx: &self.chat_idx,
+            chats: &self.chats,
+            crecs: &self.crecs,
+            cinv: &self.cinv,
+            bob: &self.bob,
+            grid: &self.grid,
+            bcast: &self.bcast,
+            shared: &self.shared,
+            info: &self.info,
+            shared_cells: self.shared_cells,
+            ablation_scan: self.ablation_scan,
+            joins: &self.joins,
+            spans_mode: self.spans_mode,
+            udp: self.udp,
+        }
+    }
 }
 
 impl World {
@@ -425,6 +473,8 @@ impl World {
             crecs_scratch: Vec::new(),
             cinv_scratch: Vec::new(),
             info_dir: std::sync::Arc::new(Vec::new()),
+            delivers: Vec::new(),
+            conn_slot_pub: std::sync::Arc::new(Vec::new()),
             drops: Vec::new(),
             warn_victims: Vec::new(),
             tick_allocs: 0,
@@ -577,6 +627,14 @@ impl World {
             first_bite_done: false,
         });
         self.conn_slot.insert(conn, slot);
+        {
+            let v = std::sync::Arc::make_mut(&mut self.conn_slot_pub);
+            let cu = conn as usize;
+            if v.len() <= cu {
+                v.resize(cu + 1, u32::MAX);
+            }
+            v[cu] = slot as u32;
+        }
         self.online += 1;
         // the directory: the pre-built INFO frame (the COW — the shared
         // board clones are replaced here when the Arc is shared)
@@ -592,25 +650,32 @@ impl World {
             }
             dir[slot] = Some(std::sync::Arc::new(f));
         }
-        let ev = &mut self.views[slot].events;
-        let a = begin(ev, S_WELCOME);
+        let mut ev = Vec::new();
+        let a = begin(&mut ev, S_WELCOME);
         ev.u32(id).u32(self.tick).f32(x as f32).f32(y as f32).str(&self.names[slot]);
-        end(ev, a);
+        end(&mut ev, a);
+        self.deliver_bytes(slot, ev);
         let (hx, hy) = (self.big.x as f32, self.big.y as f32);
-        let ev = &mut self.views[slot].events;
-        let a = begin(ev, S_HOTSPOT);
+        let mut ev = Vec::new();
+        let a = begin(&mut ev, S_HOTSPOT);
         ev.u32(self.tick).f32(hx).f32(hy).f32(core().hotspot.radius as f32);
-        end(ev, a);
+        end(&mut ev, a);
+        self.deliver_bytes(slot, ev);
         self.send_wallet(slot, W_UPDATE, |_| {});
         // a new player needs the minimap right away: just them, not everyone
         let lw = std::mem::take(&mut self.last_world);
-        self.views[slot].events.extend_from_slice(&lw);
+        self.deliver_bytes(slot, lw.clone());
         self.last_world = lw;
     }
 
     fn remove_player(&mut self, slot: usize) {
         if let Some(p) = self.players[slot].take() {
             self.conn_slot.remove(&p.conn);
+            let v = std::sync::Arc::make_mut(&mut self.conn_slot_pub);
+            let cu = p.conn as usize;
+            if v.len() > cu {
+                v[cu] = u32::MAX;
+            }
         }
         self.alive[slot] = false;
         self.ids[slot] = 0;
@@ -625,25 +690,27 @@ impl World {
     }
 
     fn reject(&mut self, slot: usize, op: u8, reason: u8) {
-        let ev = &mut self.views[slot].events;
-        let a = begin(ev, S_REJECT);
+        let mut ev = Vec::new();
+        let a = begin(&mut ev, S_REJECT);
         ev.u8(op).u8(reason);
-        end(ev, a);
+        end(&mut ev, a);
+        self.deliver_bytes(slot, ev);
     }
 
     fn fish_event(&mut self, slot: usize, f: impl FnOnce(&mut Vec<u8>)) {
-        let ev = &mut self.views[slot].events;
-        let a = begin(ev, S_FISH);
-        f(ev);
-        end(ev, a);
+        let mut ev = Vec::new();
+        let a = begin(&mut ev, S_FISH);
+        f(&mut ev);
+        end(&mut ev, a);
+        self.deliver_bytes(slot, ev);
     }
 
     fn send_wallet(&mut self, slot: usize, kind: u8, extra: impl FnOnce(&mut Vec<u8>)) {
         let p = self.players[slot].as_ref().unwrap();
         let g = game();
         let vessel = state_vessel(self.states[slot]);
-        let ev = &mut self.views[slot].events;
-        let a = begin(ev, S_WALLET);
+        let mut ev = Vec::new();
+        let a = begin(&mut ev, S_WALLET);
         ev.u64(p.cents)
             .u8(p.cooler.len() as u8)
             .u8(g.boats[p.boat_level as usize].cooler)
@@ -674,8 +741,29 @@ impl World {
             }
         }
         ev.u8(kind);
-        extra(ev);
-        end(ev, a);
+        extra(&mut ev);
+        end(&mut ev, a);
+        self.deliver_bytes(slot, ev);
+    }
+
+    /// The injection sink: the sim's reliable frames for one slot. The
+    /// UDP clients' frames queue as the tick's delivers (the owning
+    /// worker prepends them to its reliable lane); the TCP clients keep
+    /// the inline view buffer (the game thread builds their fan-out).
+    fn deliver_bytes(&mut self, slot: usize, bytes: Vec<u8>) {
+        let Some(p) = self.players[slot].as_ref() else { return };
+        let conn = p.conn;
+        if matches!(p.shared, Peer::Udp(_)) {
+            // the append-to-existing: the multiple injections per join
+            // accumulate into one deliver
+            if let Some((_, buf)) = self.delivers.iter_mut().find(|(c, _)| *c == conn) {
+                buf.extend_from_slice(&bytes);
+                return;
+            }
+            self.delivers.push((conn, bytes));
+        } else {
+            self.views[slot].events.extend_from_slice(&bytes);
+        }
     }
 
     fn feed(&mut self, typ: u8, slot: usize, species: u16, wh: u32, band: u8, extra: u8) {
@@ -814,10 +902,11 @@ impl World {
         p.cents += c.use_.outcomes[i].reward;
         p.use_total += c.use_.outcomes[i].reward;
         let total = p.use_total;
-        let ev = &mut self.views[slot].events;
-        let a = begin(ev, S_RESULT);
+        let mut ev = Vec::new();
+        let a = begin(&mut ev, S_RESULT);
         ev.u32(seq).u16(i as u16).u64(total);
-        end(ev, a);
+        end(&mut ev, a);
+        self.deliver_bytes(slot, ev);
         self.send_wallet(slot, W_UPDATE, |_| {});
         // Stormfall: the strike — the nearest living enemy within 25 units
         // takes the outcome's damage tier; RESULT still reports the roll.
@@ -868,10 +957,11 @@ impl World {
     fn damage(&mut self, slot: usize, dmg: u8, killer: Option<usize>) {
         let h = self.hp[slot].saturating_sub(dmg);
         self.hp[slot] = h;
-        let ev = &mut self.views[slot].events;
-        let a = begin(ev, S_HEALTH);
+        let mut ev = Vec::new();
+        let a = begin(&mut ev, S_HEALTH);
         ev.u32(self.ids[slot]).u8(h);
-        end(ev, a);
+        end(&mut ev, a);
+        self.deliver_bytes(slot, ev);
         if h == 0 && !self.dead[slot] {
             self.die(slot, killer);
         }
@@ -904,10 +994,11 @@ impl World {
             .unwrap_or_default();
         // the DEATH frame to the victim's own view: the id, the killer, the
         // last words (the drama: idea 22)
-        let ev = &mut self.views[slot].events;
-        let a = begin(ev, S_DEATH);
+        let mut ev = Vec::new();
+        let a = begin(&mut ev, S_DEATH);
         ev.u32(self.ids[slot]).u32(kid).str(&last_words);
-        end(ev, a);
+        end(&mut ev, a);
+        self.deliver_bytes(slot, ev);
     }
 
     /// Core LAYER: switch to a layer the current cell allows (else REJECT 16)
@@ -1457,10 +1548,11 @@ impl World {
                 if tick >= self.revive_at[slot] {
                     self.dead[slot] = false;
                     self.hp[slot] = 100;
-                    let ev = &mut self.views[slot].events;
-                    let a = begin(ev, S_HEALTH);
+                    let mut ev = Vec::new();
+                    let a = begin(&mut ev, S_HEALTH);
                     ev.u32(self.ids[slot]).u8(100);
-                    end(ev, a);
+                    end(&mut ev, a);
+                    self.deliver_bytes(slot, ev);
                 }
             } else if tick % 20 == 0 && self.hp[slot] < 100 {
                 self.hp[slot] = (self.hp[slot] + 3).min(100);
@@ -1853,11 +1945,11 @@ impl World {
         }
     }
 
-    fn fanout(&mut self, stats: &NetStats) -> (u64, u64, u64) {
+    fn fanout(&mut self, stats: &NetStats) -> std::sync::Arc<Board> {
         let f0 = Instant::now();
         // the tick's broadcast bytes, shared by every connection without copying
         let bcast = Arc::new(std::mem::take(&mut self.bcast_scratch));
-        let bchunks = if self.udp { crate::udp::chunk_broadcast(&bcast) } else { Vec::new() };
+        let bchunks = Arc::new(if self.udp { crate::udp::chunk_broadcast(&bcast) } else { Vec::new() });
         let joins = std::mem::take(&mut self.joins);
         // THE PUBLISH: the tick's snapshot becomes the Board (the double
         // buffer: the spare slot is filled, the cur flips). The buffers
@@ -1868,6 +1960,7 @@ impl World {
             cinv: Arc::new(std::mem::take(&mut self.cinv_scratch)),
             grid: std::mem::replace(&mut self.grid_scratch, Grid::new()),
             bcast: bcast.clone(),
+            bchunks: bchunks.clone(),
             shared: Arc::new(std::mem::take(&mut self.shared_scratch)),
             alive: self.alive.clone(),
             ids: self.ids.clone(),
@@ -1881,6 +1974,12 @@ impl World {
             chat_idx: self.chat_idx.clone(),
             joins,
             info: Arc::clone(&self.info_dir),
+            conn_slot: Arc::clone(&self.conn_slot_pub),
+            delivers: std::mem::take(&mut self.delivers),
+            shared_cells: self.shared_cells,
+            ablation_scan: self.ablation_scan,
+            spans_mode: self.spans_mode,
+            udp: self.udp,
         });
         self.board[self.board_cur ^ 1] = Some(board.clone());
         self.board_cur ^= 1;
@@ -1904,79 +2003,49 @@ impl World {
             info: &board.info,
             shared_cells: self.shared_cells,
             ablation_scan: self.ablation_scan,
-            joins: &self.joins,
+            joins: &board.joins,
             spans_mode: self.spans_mode,
             udp: self.udp,
         };
         let players = &self.players;
-        let packed = self.views
-            .par_iter_mut()
-            .enumerate()
-            .with_min_len(64)
-            .map(|(v, view)| {
-                if !ctx.alive[v] {
-                    return (0u64, 0u64, 0u64);
-                }
-                let tb = Instant::now();
-                TL.with(|tl| build_view(v, view, &ctx, &mut tl.borrow_mut()));
-                let build_us = tb.elapsed().as_micros() as u64;
-                if ctx.ablation_scan {
-                    // the ablation: the vis scan only — the records and the
-                    // datagrams are skipped so the scan cost is isolated
-                    view.events.clear();
-                    view.out.clear();
-                    view.unrel.clear();
-                    view.shared.clear();
-                    view.spans.clear();
-                    return (0, 0, 0);
-                }
-                let p = players[v].as_ref().unwrap();
-                let sh = match &p.shared {
-                    Peer::Udp(s) => {
-                        let ts = Instant::now();
-                        let n = crate::udp::send_tick(s, &view.events, &bchunks, &view.shared, &view.spans, ctx.crecs, &view.out, &view.unrel, ctx.tick, stats);
-                        view.events.clear();
-                        view.out.clear();
-                        view.unrel.clear();
-                        view.shared.clear();
-                        // the times return per-view (the rayon workers'
-                        // thread-locals are never drained — the old TL
-                        // accumulation only ever counted the main thread)
-                        return (n, build_us, ts.elapsed().as_micros() as u64);
-                    }
-                    Peer::Tcp(sh) => sh,
-                };
-                // hand the bytes to the IO thread, in order: own events, the
-                // shared broadcast, then this client's view
-                let mut o = sh.out.lock().unwrap();
-                if o.bytes > crate::net::MAX_BACKLOG {
-                    // the IO thread can't drain this client: drop it
-                    sh.kill.store(true, Ordering::Relaxed);
-                }
-                let mut n = view.out.len() as u64;
-                if !view.events.is_empty() {
-                    n += view.events.len() as u64;
-                    let fresh = o.take_spare();
-                    o.push_own(std::mem::replace(&mut view.events, fresh));
-                }
-                if !ctx.bcast.is_empty() {
-                    n += ctx.bcast.len() as u64;
-                    o.push_shared(ctx.bcast);
-                }
+        // The UDP clients' fan-out runs in the workers (tick_flush hands
+        // them the board below); the TCP clients (the rare path): the game
+        // thread builds their views here.
+        let mut build_us = 0u64;
+        for (v, view) in self.views.iter_mut().enumerate() {
+            if !ctx.alive[v] {
+                continue;
+            }
+            let p = match players[v].as_ref() {
+                Some(p) if matches!(p.shared, Peer::Tcp(_)) => p,
+                _ => continue,
+            };
+            let Peer::Tcp(sh) = &p.shared else { unreachable!() };
+            let tb = Instant::now();
+            TL.with(|tl| build_view(v, view, &ctx, &mut tl.borrow_mut()));
+            build_us += tb.elapsed().as_micros() as u64;
+            // hand the bytes to the IO thread, in order: own events, the
+            // shared broadcast, then this client's view
+            let mut o = sh.out.lock().unwrap();
+            if o.bytes > crate::net::MAX_BACKLOG {
+                // the IO thread can't drain this client: drop it
+                sh.kill.store(true, Ordering::Relaxed);
+            }
+            if !view.events.is_empty() {
                 let fresh = o.take_spare();
-                o.push_own(std::mem::replace(&mut view.out, fresh));
-                (n, build_us, 0)
-            })
-            .reduce(|| (0u64, 0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
-        let f1 = Instant::now();
-        if self.udp {
-            crate::udp::flush_workers(stats);
+                o.push_own(std::mem::replace(&mut view.events, fresh));
+            }
+            if !ctx.bcast.is_empty() {
+                o.push_shared(ctx.bcast);
+            }
+            let fresh = o.take_spare();
+            o.push_own(std::mem::replace(&mut view.out, fresh));
         }
-        // the fixed-vs-scaling fan cost: prep + the par_iter (f0..f1) vs
-        // the flush barrier (f1..f2) — printed per window
-        self.fan_flush_us = f1.elapsed().as_micros() as u64;
-        self.fan_prep_us = (f1 - f0).as_micros() as u64;
-        packed
+        // the fan cost: prep + the TCP build (f0..f1) — the UDP fan-out's
+        // times come from the workers (the NetStats fan counters)
+        let f1 = Instant::now();
+        self.fan_prep_us = f1.elapsed().as_micros() as u64;
+        board
     }
 
     pub fn end_tick(&mut self) {
@@ -1990,7 +2059,7 @@ impl World {
     }
 }
 
-fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
+pub(crate) fn build_view(v: usize, view: &mut View, c: &FanCtx, tl: &mut Tl) {
     let n = c.alive.len();
     if tl.stamp.len() < n {
         tl.stamp.resize(n, 0);
@@ -2512,9 +2581,9 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         let t1 = Instant::now();
         w.encode_and_grid();
         let t2 = Instant::now();
-        let (bytes, build_us, send_us) = w.fanout(&stats);
+        let board = w.fanout(&stats);
         for io in &ios {
-            io.tick_flush();
+            io.tick_flush(&board);
         }
         w.end_tick();
         // THE RECLAIM: the previous tick's board returns to the scratch
@@ -2547,9 +2616,9 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         prof.grid += t2 - t1;
         prof.fan += t3 - t2;
         prof.worst = prof.worst.max(t3 - t0);
-        prof.bytes += bytes;
-        prof.build_us += build_us;
-        prof.send_us += send_us;
+        // the UDP bytes/times: the workers accumulate into the NetStats
+        // fan counters; the game thread's prof covers the publish + the TCP
+        prof.send_us += 0;
         // the percentile trackers: the tick + the fanout durations (the
         // lock-free records: the jitter profile per 5s window)
         let tick_us = (t3 - t0).as_micros() as f64;
@@ -2563,8 +2632,10 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
         if last_report.elapsed() >= Duration::from_secs(5) {
             let n = prof.ticks.max(1) as u32;
             let secs = last_report.elapsed().as_secs_f64();
+            let wfb = stats.fan_build_us.swap(0, Ordering::Relaxed) / (n.max(1) as u64);
+            let wfs = stats.fan_send_us.swap(0, Ordering::Relaxed) / (n.max(1) as u64);
             eprintln!(
-                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | tick p50/p99/p999 {}us/{}us/{}us | phases p50/p99 sim {}us/{}us grid {}us/{}us fan {}us/{}us | fan prep {}us flush {}us | live {}B allocs {} | conns +{} -{} slow-kicks {} udp-tx-drops {}",
+                "tick {} | online {} | avg sim {:.2}ms grid {:.2}ms fanout {:.2}ms | worst {:.2}ms | late {} | out {:.1} MB/s ({} B/player/s) | fan build/send {}us/{}us | workers build/send {}us/{}us | tick p50/p99/p999 {}us/{}us/{}us | phases p50/p99 sim {}us/{}us grid {}us/{}us fan {}us/{}us | fan prep {}us flush {}us | live {}B allocs {} | conns +{} -{} slow-kicks {} udp-tx-drops {}",
                 w.tick,
                 w.online,
                 (prof.sim / n).as_secs_f64() * 1e3,
@@ -2576,6 +2647,8 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
                 if w.online > 0 { (prof.bytes as f64 / secs / w.online as f64) as u64 } else { 0 },
                 prof.build_us / prof.ticks.max(1),
                 prof.send_us / prof.ticks.max(1),
+                wfb,
+                wfs,
                 w.tick_tracker.p50().unwrap_or(0.0),
                 w.tick_tracker.p99().unwrap_or(0.0),
                 w.tick_tracker.p999().unwrap_or(0.0),

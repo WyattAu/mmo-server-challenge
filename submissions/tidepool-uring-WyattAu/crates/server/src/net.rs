@@ -95,21 +95,30 @@ pub struct IoHandle {
     newconns: Mutex<Vec<TcpStream>>,
     flush: AtomicBool,
     waker: Waker,
+    /// the published board: the worker takes it on the flush and runs its
+    /// clients' fan-out (v2: the workers own the fan-out)
+    board: Mutex<Option<std::sync::Arc<crate::game::Board>>>,
 }
 
 impl IoHandle {
     pub(crate) fn new(waker: Waker) -> Self {
-        IoHandle { inbox: Mutex::new(Vec::new()), newconns: Mutex::new(Vec::new()), flush: AtomicBool::new(false), waker }
+        IoHandle { inbox: Mutex::new(Vec::new()), newconns: Mutex::new(Vec::new()), flush: AtomicBool::new(false), waker, board: Mutex::new(None) }
     }
     /// True once per `tick_flush` (the IO thread starts a new per-tick window).
     pub(crate) fn take_flush(&self) -> bool {
         self.flush.swap(false, Ordering::AcqRel)
     }
+    /// The published board for this tick (taken once per flush).
+    pub fn take_board(&self) -> Option<std::sync::Arc<crate::game::Board>> {
+        self.board.lock().unwrap().take()
+    }
     pub fn wake(&self) {
         let _ = self.waker.wake();
     }
-    /// Called by the game thread once per tick: flush every connection.
-    pub fn tick_flush(&self) {
+    /// Called by the game thread once per tick: publish the board + flush
+    /// every connection (the worker starts its per-tick fan-out).
+    pub fn tick_flush(&self, board: &std::sync::Arc<crate::game::Board>) {
+        *self.board.lock().unwrap() = Some(board.clone());
         self.flush.store(true, Ordering::Release);
         let _ = self.waker.wake();
     }
@@ -135,6 +144,11 @@ pub struct NetStats {
     pub send_calls: AtomicU64,
     /// the outbox depth summed per call (the average is the report's)
     pub send_outbox: AtomicU64,
+    /// the workers' fan-out times (us, accumulated per tick; the report
+    /// divides by the ticks): the build (the vis scan + the assembly) and
+    /// the send (send_tick)
+    pub fan_build_us: AtomicU64,
+    pub fan_send_us: AtomicU64,
 }
 
 struct IoConn {
@@ -172,6 +186,7 @@ pub fn start(
             newconns: Mutex::new(Vec::new()),
             flush: AtomicBool::new(false),
             waker,
+            board: Mutex::new(None),
         }));
         polls.push(poll);
     }
