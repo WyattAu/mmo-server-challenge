@@ -187,6 +187,20 @@ struct ZoneFrenzy {
     next_start: u32,
 }
 
+/// The published board: tick T's snapshot (CAMPAIGN-PROCEDURE the v2
+/// step 2). The fan-out reads it; v2 step 3 moves that read into the
+/// workers. Double-buffered in the World: the sim fills the spare while
+/// the readers hold the current; the buffers return to the scratch via
+/// the reclaim when the last reader drops.
+struct Board {
+    tick: u32,
+    crecs: std::sync::Arc<Vec<[u8; STATE_RECORD]>>,
+    cinv: std::sync::Arc<Vec<u32>>,
+    grid: Grid,
+    bcast: std::sync::Arc<Vec<u8>>,
+    shared: std::sync::Arc<Vec<RowBlocks>>,
+}
+
 pub struct World {
     tick: u32,
     rng: SplitMix64,
@@ -207,15 +221,16 @@ pub struct World {
     // Stormfall: the cell-ordered STATE records (the same order as the
     // grid's items) — the fanout copies the visible players' records as
     // contiguous ranges instead of ~180 scattered 13-byte memcpys
-    /// the cell-ordered records, shared with the span datagrams by the Arc
-    /// (the zero-copy: the sendmmsg iovecs point into this buffer; the
-    /// clones drop in the synchronous send before the next encode)
-    crecs: std::sync::Arc<Vec<[u8; STATE_RECORD]>>,
-    /// the scatter's working buffer, swapped into the Arc each tick
+    /// the scatter's working buffer: filled per tick, published as the
+    /// Board's crecs, returned by the reclaim
     crecs_scratch: Vec<[u8; STATE_RECORD]>,
     /// slot -> the crecs position (the cell-ordered index); the fanout's
     /// range copies address the crecs through it
-    cinv: Vec<u32>,
+    cinv_scratch: Vec<u32>,
+    /// the double-buffered published boards: the current (the fan-out
+    /// reads it) and the spare (the sim fills it)
+    board: [Option<std::sync::Arc<Board>>; 2],
+    board_cur: usize,
     // Stormfall: the storm combat
     hp: Vec<u8>,
     /// Stormfall: the ground drops (x, y, unbanked cores) — the death spills,
@@ -233,7 +248,7 @@ pub struct World {
     /// so one datagram covers a whole run of cells and the per-viewer
     /// entry count drops from per-cell (~10-30) to per-row (~2-6).
     /// AB-gated: STORMFALL_SHARED=1.
-    shared: Vec<RowBlocks>,
+    shared_scratch: Vec<RowBlocks>,
     /// the dock AMM: per species, the recent-sold weight (lb). Heavy
     /// selling floods the market and the price drops; the decay recovers
     /// it when a species stops getting hammered.
@@ -278,14 +293,14 @@ pub struct World {
     // world
     /// core terrain: which layers may stand in each cell (data/tidepool_terrain.txt)
     map: TerrainMap,
-    grid: Grid,
+    grid_scratch: Grid,
     stock: Vec<f32>,
     big: HotspotPath, // the core hotspot; Tidepool's Big Frenzy
     big_k: u64,
     zone_frenzy: [ZoneFrenzy; 2],
     server_best: Vec<u32>,
     chats: Vec<String>,
-    bcast: Vec<u8>,
+    bcast_scratch: Vec<u8>,
     world_dirty: bool,
     last_world: Vec<u8>,
     online: usize,
@@ -387,13 +402,12 @@ impl World {
             names: Vec::new(),
             boat_lv: Vec::new(),
             layers: Vec::new(),
-            crecs: std::sync::Arc::new(Vec::new()),
             crecs_scratch: Vec::new(),
-            cinv: Vec::new(),
+            cinv_scratch: Vec::new(),
             drops: Vec::new(),
             warn_victims: Vec::new(),
             tick_allocs: 0,
-            shared: (0..GRID).map(|_| RowBlocks::default()).collect(),
+            shared_scratch: (0..GRID).map(|_| RowBlocks::default()).collect(),
             // the shared cell-block fanout: OFF by default — at 1000 bots
             // the per-viewer block entries (the DATA header + the sendmmsg
             // entry each) cost more than the record copies they save
@@ -427,14 +441,16 @@ impl World {
             joins_this_tick: 0,
             last_tick_us: 0,
             map,
-            grid: Grid::new(),
+            grid_scratch: Grid::new(),
+            board: [None, None],
+            board_cur: 0,
             stock: vec![1.0; STOCK_GRID * STOCK_GRID],
             big,
             big_k: 0,
             zone_frenzy,
             server_best: vec![0; g.species.len()],
             chats: Vec::new(),
-            bcast: Vec::new(),
+            bcast_scratch: Vec::new(),
             world_dirty: true,
             last_world: Vec::new(),
             online: 0,
@@ -462,7 +478,7 @@ impl World {
             self.names.push(String::new());
             self.boat_lv.push(0);
             self.layers.push(0);
-            self.cinv.push(0);
+            self.cinv_scratch.push(0);
             self.hp.push(100);
             self.dead.push(false);
             self.revive_at.push(0);
@@ -628,7 +644,7 @@ impl World {
     }
 
     fn feed(&mut self, typ: u8, slot: usize, species: u16, wh: u32, band: u8, extra: u8) {
-        let b = &mut self.bcast;
+        let b = &mut self.bcast_scratch;
         let a = begin(b, S_FEED);
         let (id, name) = if slot == usize::MAX { (0, "") } else { (self.ids[slot], self.names[slot].as_str()) };
         b.u8(typ).u32(id).str(name).u16(species).u32(wh).u8(band).u8(extra);
@@ -787,7 +803,7 @@ impl World {
         let (x0, x1) = (cx.saturating_sub(r), (cx + r).min(GRID - 1));
         let (y0, y1) = (cy.saturating_sub(r), (cy + r).min(GRID - 1));
         let mut best: Option<(usize, f32)> = None;
-        let g = &self.grid;
+        let g = &self.grid_scratch;
         for gy in y0..=y1 {
             let row = gy * GRID;
             for gx in x0..=x1 {
@@ -1461,7 +1477,7 @@ impl World {
             self.big.seek(k, &self.map);
             self.big_k = k;
             self.world_dirty = true;
-            let b = &mut self.bcast;
+            let b = &mut self.bcast_scratch;
             let a = begin(b, S_HOTSPOT);
             b.u32(tick).f32(self.big.x as f32).f32(self.big.y as f32).f32(core().hotspot.radius as f32);
             end(b, a);
@@ -1564,7 +1580,7 @@ impl World {
                     *d = d.saturating_add(1);
                 }
             }
-            let b = &mut self.bcast;
+            let b = &mut self.bcast_scratch;
             let a = begin(b, S_WORLD);
             b.u32(tick);
             let mut fr: Vec<(u8, f32, f32, f32, u32)> = Vec::new();
@@ -1613,7 +1629,7 @@ impl World {
         // over the occupied cells only, and the scatter fills the cell-
         // ordered arrays from the workers' own ranges. O(n) with no
         // comparisons, vs the O(n log n) key sort this replaces.
-        let gr = &mut self.grid;
+        let gr = &mut self.grid_scratch;
         let (xs, ys, alive, dead) = (&self.xs, &self.ys, &self.alive, &self.dead);
         if gr.slot_cell.len() < n {
             gr.slot_cell.resize(n, u32::MAX);
@@ -1695,11 +1711,11 @@ impl World {
         gr.py.resize(nalive, 0.0);
         gr.gid.resize(nalive, 0);
         gr.fl.resize(nalive, 0);
-        self.cinv.clear();
-        self.cinv.resize(n, 0);
+        self.cinv_scratch.clear();
+        self.cinv_scratch.resize(n, 0);
         {
             let (items, px, py, gid, fl) = (&mut gr.items, &mut gr.px, &mut gr.py, &mut gr.gid, &mut gr.fl);
-            let (crecs, cinv) = (&mut crecs_v, &mut self.cinv);
+            let (crecs, cinv) = (&mut crecs_v, &mut self.cinv_scratch);
             let (ids, changed, chat_idx) = (&self.ids, &self.changed, &self.chat_idx);
             let (wranks, wcounts) = (gr.wranks.iter_mut(), gr.wcounts.iter());
             let slot_cell = &gr.slot_cell[..n];
@@ -1736,7 +1752,9 @@ impl World {
                     cinv[q] = pos as u32;
                 }
             });
-            self.crecs = std::sync::Arc::new(std::mem::take(&mut crecs_v));
+            // the filled Vec returns to the scratch: the publish (in the
+            // fanout) takes it into the Board
+            self.crecs_scratch = std::mem::take(&mut crecs_v);
         }
         #[inline]
         fn start_read(start: &[u32], c: usize) -> u32 {
@@ -1759,13 +1777,13 @@ impl World {
             const REC_PER_DG: usize = 100; // 9B hdr + 1300B <= ROW_ARC_MAX
             let tick = self.tick;
             let (recs, items) = (&self.recs, &gr.items);
-            for rb in self.shared.iter_mut() {
+            for rb in self.shared_scratch.iter_mut() {
                 rb.arcs.clear();
                 rb.cells.clear();
             }
             for gy in 0..GRID {
                 let row = gy * GRID;
-                let rb = &mut self.shared[gy];
+                let rb = &mut self.shared_scratch[gy];
                 let mut cur: Vec<u8> = Vec::new();
                 for cx in 0..GRID {
                     let ci = row + cx;
@@ -1803,8 +1821,21 @@ impl World {
     fn fanout(&mut self, stats: &NetStats) -> (u64, u64, u64) {
         let f0 = Instant::now();
         // the tick's broadcast bytes, shared by every connection without copying
-        let bcast = Arc::new(std::mem::take(&mut self.bcast));
+        let bcast = Arc::new(std::mem::take(&mut self.bcast_scratch));
         let bchunks = if self.udp { crate::udp::chunk_broadcast(&bcast) } else { Vec::new() };
+        // THE PUBLISH: the tick's snapshot becomes the Board (the double
+        // buffer: the spare slot is filled, the cur flips). The buffers
+        // come back through the reclaim when the readers drop.
+        let board = Arc::new(Board {
+            tick: self.tick,
+            crecs: Arc::new(std::mem::take(&mut self.crecs_scratch)),
+            cinv: Arc::new(std::mem::take(&mut self.cinv_scratch)),
+            grid: std::mem::replace(&mut self.grid_scratch, Grid::new()),
+            bcast: bcast.clone(),
+            shared: Arc::new(std::mem::take(&mut self.shared_scratch)),
+        });
+        self.board[self.board_cur ^ 1] = Some(board.clone());
+        self.board_cur ^= 1;
         let joins = std::mem::take(&mut self.joins);
         let ctx = FanCtx {
             tick: self.tick,
@@ -1819,12 +1850,12 @@ impl World {
             chat_idx: &self.chat_idx,
             chats: &self.chats,
             recs: &self.recs,
-            crecs: &self.crecs,
-            cinv: &self.cinv,
+            crecs: &board.crecs,
+            cinv: &board.cinv,
             bob: &self.bob,
-            grid: &self.grid,
+            grid: &board.grid,
             bcast: &bcast,
-            shared: &self.shared,
+            shared: &board.shared,
             shared_cells: self.shared_cells,
             ablation_scan: self.ablation_scan,
             joins: &self.joins,
@@ -1908,7 +1939,7 @@ impl World {
             self.chat_idx[i] = NONE;
         }
         self.chats.clear();
-        self.bcast.clear();
+        self.bcast_scratch.clear();
         self.tick += 1;
     }
 }
@@ -2439,6 +2470,29 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
             io.tick_flush();
         }
         w.end_tick();
+        // THE RECLAIM: the previous tick's board returns to the scratch
+        // when the last reader dropped (always, while the fan-out is in
+        // this thread; the workers will hold it across the barrier).
+        {
+            let prev = w.board_cur ^ 1;
+            if let Some(b) = w.board[prev].take() {
+                if let Ok(b) = Arc::try_unwrap(b) {
+                    if let Ok(v) = Arc::try_unwrap(b.crecs) {
+                        w.crecs_scratch = v;
+                    }
+                    if let Ok(v) = Arc::try_unwrap(b.cinv) {
+                        w.cinv_scratch = v;
+                    }
+                    if let Ok(v) = Arc::try_unwrap(b.bcast) {
+                        w.bcast_scratch = v;
+                    }
+                    if let Ok(v) = Arc::try_unwrap(b.shared) {
+                        w.shared_scratch = v;
+                    }
+                    w.grid_scratch = b.grid;
+                }
+            }
+        }
         let t3 = Instant::now();
 
         prof.ticks += 1;
