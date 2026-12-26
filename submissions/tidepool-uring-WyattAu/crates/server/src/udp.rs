@@ -148,18 +148,39 @@ pub fn start(bind: &str, ports: std::ops::Range<u16>, senders: usize, stats: Arc
     let clones: Vec<UdpSocket> = socks.iter().map(|s| s.try_clone()).collect::<Result<_, _>>()?;
     SOCKETS.set(socks).map_err(|_| std::io::Error::other("udp already started"))?;
     let secret = RandomState::new();
+    // the worker count: the mio path groups the sockets per worker (the
+    // worker owns its sockets, sessions, and sends); URING_UDP=1 keeps one
+    // socket per worker (the uring path is per-socket for now). The env
+    // override is for the sweeps.
+    let n_socks = clones.len();
+    let env_w = std::env::var("UDP_WORKERS").ok().and_then(|s| s.parse::<usize>().ok());
+    let workers = if std::env::var("URING_UDP").as_deref() == Ok("1") {
+        n_socks
+    } else if let Some(w) = env_w {
+        w.clamp(1, n_socks)
+    } else {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(n_socks).max(1)
+    };
     let mut handles = Vec::new();
+    let mut groups: Vec<Vec<(usize, UdpSocket)>> = (0..workers).map(|_| Vec::new()).collect();
     for (i, s) in clones.into_iter().enumerate() {
+        groups[i % workers].push((i, s));
+    }
+    for (w_idx, group) in groups.into_iter().enumerate() {
         let poll = Poll::new()?;
         let waker = Waker::new(poll.registry(), Token(usize::MAX))?;
-        let mut sock = MioUdp::from_std(s);
-        poll.registry().register(&mut sock, Token(0), Interest::READABLE)?;
         let h = Arc::new(IoHandle::new(waker));
         handles.push(h.clone());
+        let mut socks = Vec::new();
+        for (i, s) in group {
+            let mut sock = MioUdp::from_std(s);
+            poll.registry().register(&mut sock, Token(socks.len()), Interest::READABLE)?;
+            socks.push((i, sock));
+        }
         let (st, secret) = (stats.clone(), secret.clone());
         std::thread::Builder::new()
-            .name(format!("udp-{i}"))
-            .spawn(move || IoThread::new(i, sock, h, st, secret).run(poll))?;
+            .name(format!("udp-w{w_idx}"))
+            .spawn(move || IoThread::new(w_idx, socks, h, st, secret).run(poll))?;
     }
     Ok(handles)
 }
@@ -196,8 +217,9 @@ struct Local {
 }
 
 struct IoThread {
-    idx: usize,
-    sock: MioUdp,
+    w_idx: usize,
+    /// this worker's sockets: (the global index for SOCKETS/Tx, the socket)
+    socks: Vec<(usize, MioUdp)>,
     h: Arc<IoHandle>,
     stats: Arc<NetStats>,
     secret: RandomState,
@@ -207,8 +229,8 @@ struct IoThread {
 }
 
 impl IoThread {
-    fn new(idx: usize, sock: MioUdp, h: Arc<IoHandle>, stats: Arc<NetStats>, secret: RandomState) -> Self {
-        IoThread { idx, sock, h, stats, secret, sessions: HashMap::new(), inbox: Vec::new(), t0: Instant::now() }
+    fn new(w_idx: usize, socks: Vec<(usize, MioUdp)>, h: Arc<IoHandle>, stats: Arc<NetStats>, secret: RandomState) -> Self {
+        IoThread { w_idx, socks, h, stats, secret, sessions: HashMap::new(), inbox: Vec::new(), t0: Instant::now() }
     }
 
     fn cookie(&self, addr: SocketAddr, nonce: u64, epoch: u64) -> u64 {
@@ -221,8 +243,8 @@ impl IoThread {
         self.t0.elapsed().as_secs() / 10
     }
 
-    fn reply(&self, addr: SocketAddr, d: &[u8]) {
-        let _ = self.sock.send_to(d, addr);
+    fn reply(&self, sock_pos: usize, addr: SocketAddr, d: &[u8]) {
+        let _ = self.socks[sock_pos].1.send_to(d, addr);
     }
 
     fn run(mut self, mut poll: Poll) {
@@ -258,7 +280,6 @@ impl IoThread {
                 h
             })
             .collect();
-        let fd = self.sock.as_raw_fd();
         loop {
             let _ = poll.poll(&mut events, Some(Duration::from_millis(20)));
             if self.h.take_flush() {
@@ -268,7 +289,13 @@ impl IoThread {
                     l.bytes = 0;
                 }
             }
-            'rounds: for _round in 0..RX_ROUNDS {
+            for event in events.iter() {
+                let pos = event.token().0;
+                if pos >= self.socks.len() {
+                    continue; // the waker token
+                }
+                let fd = self.socks[pos].1.as_raw_fd();
+                'rounds: for _round in 0..RX_ROUNDS {
                 let n = unsafe { libc::recvmmsg(fd, msgs.as_mut_ptr(), RX_BATCH as _, libc::MSG_DONTWAIT, std::ptr::null_mut()) };
                 if n <= 0 {
                     break 'rounds; // drained, EAGAIN, or interrupted
@@ -286,10 +313,11 @@ impl IoThread {
                             u16::from_be((*sa).sin_port),
                         ))
                     };
-                    self.on_datagram(&rbufs[i][..len], addr);
+                    self.on_datagram(pos, &rbufs[i][..len], addr);
                 }
                 if (n as usize) < RX_BATCH {
                     break 'rounds; // the port drained
+                }
                 }
             }
             let now = Instant::now();
@@ -316,7 +344,8 @@ impl IoThread {
             if say_bye {
                 let mut d = vec![K_BYE];
                 d.extend_from_slice(&l.s.id.to_le_bytes());
-                self.reply(addr, &d);
+                let pos = self.socks.iter().position(|(i, _)| *i == l.s.sock).unwrap_or(0);
+                self.reply(pos, addr, &d);
             }
             l.s.kill.store(true, Ordering::Relaxed);
             self.inbox.push(NetEv::Close { conn: l.conn });
@@ -324,7 +353,7 @@ impl IoThread {
         }
     }
 
-    fn on_datagram(&mut self, d: &[u8], addr: SocketAddr) {
+    fn on_datagram(&mut self, sock_pos: usize, d: &[u8], addr: SocketAddr) {
         if d.is_empty() {
             return;
         }
@@ -335,7 +364,7 @@ impl IoThread {
                 let mut r = vec![K_CHALLENGE];
                 r.extend_from_slice(&nonce.to_le_bytes());
                 r.extend_from_slice(&self.cookie(addr, nonce, self.epoch()).to_le_bytes());
-                self.reply(addr, &r);
+                self.reply(sock_pos, addr, &r);
             }
             K_CONNECT if d.len() >= 17 => {
                 let (nonce, cookie) = (u64at(1), u64at(9));
@@ -349,7 +378,7 @@ impl IoThread {
                         let mut r = vec![K_ACCEPT];
                         r.extend_from_slice(&nonce.to_le_bytes());
                         r.extend_from_slice(&l.s.id.to_le_bytes());
-                        self.reply(addr, &r);
+                        self.reply(sock_pos, addr, &r);
                         return;
                     }
                     self.close(addr, false); // a new connection from the same address
@@ -359,7 +388,7 @@ impl IoThread {
                 let s = Arc::new(Session {
                     id,
                     addr,
-                    sock: self.idx,
+                    sock: self.socks[sock_pos].0,
                     kill: AtomicBool::new(false),
                     st: Mutex::new(SessState { next_seq: 1, recv_next: 1, ..Default::default() }),
                 });
@@ -369,7 +398,7 @@ impl IoThread {
                 let mut r = vec![K_ACCEPT];
                 r.extend_from_slice(&nonce.to_le_bytes());
                 r.extend_from_slice(&id.to_le_bytes());
-                self.reply(addr, &r);
+                self.reply(sock_pos, addr, &r);
             }
             K_DATA => {
                 let Some(data) = parse_data(d) else { return };
@@ -952,6 +981,8 @@ use std::os::fd::AsRawFd as _;
 
 impl IoThread {
     fn run_uring(mut self) {
+        // the uring path: one socket per worker (W is forced to the socket
+        // count under URING_UDP=1; the grouping is the mio path's step)
         // The PBUF rings register ONLY while the ring is R_DISABLED
         // (the kernel 6.8: an active ring rejects them with EINVAL —
         // the earlier run's panic). The flow: the R_DISABLED build ->
@@ -978,7 +1009,7 @@ impl IoThread {
 
         // arm the multishot recvmsg
         let entry = io_uring::opcode::RecvMsgMulti::new(
-            io_uring::types::Fd(self.sock.as_raw_fd()),
+            io_uring::types::Fd(self.socks[0].1.as_raw_fd()),
             &msghdr as *const _ as *const libc::msghdr,
             1, // the bgid
         )
@@ -1024,7 +1055,7 @@ impl IoThread {
                     };
                     if let Some((payload, addr)) = payload {
                         self.stats.bytes_in.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                        self.on_datagram(&payload, addr);
+                        self.on_datagram(0, &payload, addr);
                         batch.push((bid, 0, payload, addr));
                     }
                     returns += 1;
@@ -1045,7 +1076,7 @@ impl IoThread {
             }
             if rearm {
                 let entry = io_uring::opcode::RecvMsgMulti::new(
-                    io_uring::types::Fd(self.sock.as_raw_fd()),
+                    io_uring::types::Fd(self.socks[0].1.as_raw_fd()),
                     &msghdr as *const _ as *const libc::msghdr,
                     0,
                 )
