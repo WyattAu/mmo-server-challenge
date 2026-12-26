@@ -842,6 +842,7 @@ fn split_tick_end(unrel: &[u8]) -> (Option<Vec<u8>>, &[u8]) {
 /// resend queue, then everything due goes out with the unreliable snapshot.
 /// Returns the bytes queued.
 pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(Arc<Vec<u8>>, u32, u32)], spans: &[RecordSpan], crecs: &std::sync::Arc<Vec<[u8; 13]>>, rel: &[u8], unrel: &[u8], tick: u32, stats: &NetStats) -> u64 {
+    let send_t0 = Instant::now();
     let mut st = s.st.lock().unwrap();
     let st = &mut *st;
     let add = |st: &mut SessState, body: Body| {
@@ -855,6 +856,9 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(
         add(st, Body::Shared(b.clone()));
     }
     split_frames(rel, |c| add(st, Body::Own(c.to_vec())));
+    let send_t1 = Instant::now();
+    stats.send_enqueue.fetch_add((send_t1 - send_t0).as_nanos() as u64, Ordering::Relaxed);
+    stats.send_outbox.fetch_add(st.out.len() as u64, Ordering::Relaxed);
     if st.out_bytes > MAX_BACKLOG {
         // the client stopped acking: drop it
         stats.slow_kicks.fetch_add(1, Ordering::Relaxed);
@@ -862,7 +866,7 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(
         return 0;
     }
     let hdr = (s.id, st.recv_next, tick, st.next_seq);
-    TX.with(|tx| {
+    let total = TX.with(|tx| {
         let tx = &mut *tx.borrow_mut();
         let hdr = (s.id, st.recv_next, tick, st.next_seq);
         if shared.is_empty() && spans.is_empty() {
@@ -960,7 +964,11 @@ pub fn send_tick(s: &Session, events: &[u8], bcast: &[Arc<Vec<u8>>], shared: &[(
             push_out(tx, s, buf, segs, stats);
         }
         total
-    })
+    });
+    let send_t2 = Instant::now();
+    stats.send_calls.fetch_add(1, Ordering::Relaxed);
+    stats.send_assemble.fetch_add((send_t2 - send_t1).as_nanos() as u64, Ordering::Relaxed);
+    total
 }
 
 /// Split this tick's broadcast bytes into shared reliable chunks (once per tick).

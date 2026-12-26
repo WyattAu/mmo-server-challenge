@@ -2594,6 +2594,13 @@ pub fn run(mut w: World, ios: Vec<Arc<IoHandle>>, stats: Arc<NetStats>) {
                 stats.slow_kicks.load(Ordering::Relaxed),
                 stats.tx_drops.load(Ordering::Relaxed),
             );
+            {
+                let calls = stats.send_calls.swap(0, Ordering::Relaxed).max(1);
+                let enq = stats.send_enqueue.swap(0, Ordering::Relaxed) / calls;
+                let asm = stats.send_assemble.swap(0, Ordering::Relaxed) / calls;
+                let ob = stats.send_outbox.swap(0, Ordering::Relaxed) / calls;
+                eprintln!("DBG send/call: enqueue {}ns assemble {}ns outbox {} entries, calls {calls}", enq, asm, ob);
+            }
             prof = Prof::default();
             last_report = Instant::now();
         }

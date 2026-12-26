@@ -124,6 +124,17 @@ pub struct NetStats {
     pub slow_kicks: AtomicU64,
     /// UDP datagrams the kernel refused (send buffer full)
     pub tx_drops: AtomicU64,
+    /// the send_tick phase KPIs (the per-call nanos, accumulated; the
+    /// report divides by the calls): the enqueue (the reliable lane's
+    /// per-tick additions), the scan (the outbox resend pass), the
+    /// assemble (the datagram build), the push (the syscall handoff)
+    pub send_enqueue: AtomicU64,
+    pub send_scan: AtomicU64,
+    pub send_assemble: AtomicU64,
+    pub send_push: AtomicU64,
+    pub send_calls: AtomicU64,
+    /// the outbox depth summed per call (the average is the report's)
+    pub send_outbox: AtomicU64,
 }
 
 struct IoConn {
