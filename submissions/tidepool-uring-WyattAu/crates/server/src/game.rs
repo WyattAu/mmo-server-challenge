@@ -591,6 +591,7 @@ impl World {
         self.xs[slot] = x as f32;
         self.ys[slot] = y as f32;
         self.states[slot] = pack_state(terrain::VESSEL_FOOT, ACT_IDLE);
+        self.upd_rec(slot);
         self.prev_states[slot] = self.states[slot];
         self.bob[slot] = (0, 0);
         self.next_event[slot] = NONE;
@@ -746,6 +747,19 @@ impl World {
         self.deliver_bytes(slot, ev);
     }
 
+    /// The incremental record update: the slot's 13-byte STATE record is
+    /// maintained at the mutation sites (the movement, the state changes,
+    /// the join) instead of being re-built for every player every tick
+    /// (the encode's records fill was 77% of the grid cost at 4k: the
+    /// memory-stall-bound re-read of five scattered arrays).
+    fn upd_rec(&mut self, slot: usize) {
+        let r = &mut self.recs[slot];
+        r[0..4].copy_from_slice(&self.ids[slot].to_le_bytes());
+        r[4..8].copy_from_slice(&self.xs[slot].to_le_bytes());
+        r[8..12].copy_from_slice(&self.ys[slot].to_le_bytes());
+        r[12] = self.states[slot];
+    }
+
     /// The injection sink: the sim's reliable frames for one slot. The
     /// UDP clients' frames queue as the tick's delivers (the owning
     /// worker prepends them to its reliable lane); the TCP clients keep
@@ -777,6 +791,8 @@ impl World {
     fn set_activity(&mut self, slot: usize, act: u8) {
         let v = state_vessel(self.states[slot]);
         self.states[slot] = pack_state(v, act);
+        self.changed[slot] = true;
+        self.upd_rec(slot);
     }
 
     /// The fish got away. Species and weight band are always revealed (the
@@ -1039,6 +1055,8 @@ impl World {
         let vessel = terrain::vessel_of_layer(self.layers[slot]);
         let act = state_act(self.states[slot]);
         self.states[slot] = pack_state(vessel, act);
+        self.changed[slot] = true;
+        self.upd_rec(slot);
     }
 
     /// Deepest fishing zone you may cast into: your boat's level while
@@ -1521,6 +1539,7 @@ impl World {
             let (nx, ny) = step_terrain(&self.map, self.xs[slot], self.ys[slot], dx, dy, self.layers[slot]);
             self.xs[slot] = nx;
             self.ys[slot] = ny;
+            self.upd_rec(slot);
         }
 
         // Stormfall: the storm strikes (every 20 ticks, the players in the
@@ -1733,22 +1752,8 @@ impl World {
 
     fn encode_and_grid(&mut self) {
         let n = self.alive.len();
-        let (recs, changed) = (&mut self.recs, &mut self.changed);
-        let (ids, xs, ys, states, prev, alive, dead) =
-            (&self.ids, &self.xs, &self.ys, &self.states, &mut self.prev_states, &self.alive, &self.dead);
-        recs.par_iter_mut().zip(changed.par_iter_mut()).zip(prev.par_iter_mut()).enumerate().for_each(
-            |(i, ((r, ch), pv))| {
-                if !alive[i] {
-                    return;
-                }
-                r[0..4].copy_from_slice(&ids[i].to_le_bytes());
-                r[4..8].copy_from_slice(&xs[i].to_le_bytes());
-                r[8..12].copy_from_slice(&ys[i].to_le_bytes());
-                r[12] = states[i];
-                *ch = states[i] != *pv;
-                *pv = states[i];
-            },
-        );
+        // the records: maintained incrementally at the mutation sites
+        // (upd_rec); the changed flags too (the sites set them).
         // bucket players into cells: the dirty-cell counting sort. Each
         // worker owns a row range of the grid — the serial slot pass
         // computes slot->cell, each worker counts its range's cells (no
@@ -1875,7 +1880,7 @@ impl World {
                         f |= FL_DUE;
                     }
                     fl[pos] = f;
-                    crecs[pos] = recs[q];
+                    crecs[pos] = self.recs[q];
                     cinv[q] = pos as u32;
                 }
             });
@@ -2050,6 +2055,9 @@ impl World {
 
     pub fn end_tick(&mut self) {
         self.joins_this_tick = 0;
+        for c in self.changed.iter_mut() {
+            *c = false;
+        }
         for i in 0..self.chat_idx.len() {
             self.chat_idx[i] = NONE;
         }
